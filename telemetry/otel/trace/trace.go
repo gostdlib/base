@@ -15,12 +15,8 @@ stall or require error checking in the main code.
 
 This code is taken and expand from github.com/gostdlib/internal/trace .
 
-This package defaults to using the OTEL stdout exporter. If the environment variable "TracingEndpoint" is set,
-this will be used to send traces to an OTEL collector. Tracing collectors seem to be setup as insecure by default,
-so this uses insecure connections unless the environment variable "TracingTLS" is set to true, in which case TLS
-with the system root CAs is used. The endpoint is used in every environment when set. If the collector cannot be
-reached at startup, an error is logged and startup continues: the connection keeps retrying, and spans are dropped
-until the collector is reachable.
+If TracingEndpoint is set, configure the collector transport with init.WithTraceExporterFactory, or supply a custom
+provider. The factory receives the endpoint in every environment. Initialization fails if no exporter is configured.
 
 If TracingEndpoint is not set and if it is not a production environment, the stdout exporter will be used to
 send to stderr. Tracing can be disabled entirely with init.WithDisableTrace().
@@ -32,17 +28,15 @@ The default trace provider can be replaced by using init.WithTraceProvider() or 
 init.Service() is called. The new trace provider can have a different sampler or other settings.
 
 Whichever provider is used is registered as the OTEL global tracer provider along with the W3C TraceContext
-propagator, so instrumentation that uses the globals (such as otelgrpc) sends to it.
+propagator, so instrumentation that uses the globals sends to it.
 */
 package trace
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,16 +47,11 @@ import (
 	"github.com/gostdlib/base/telemetry/otel/trace/sampler"
 	"github.com/gostdlib/base/values/isset"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdkTrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/connectivity"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 // tracerKeyType is the key type for the tracer in the context.
@@ -73,14 +62,17 @@ var TracerNameKey = tracerKeyType(1)
 
 var defaultTP atomic.Pointer[sdkTrace.TracerProvider]
 var once sync.Once
-var connTimeout = 5 * time.Second
+var initErr error
+
+// ExporterFactory creates an exporter for TracingEndpoint. On success the provider owns it and shuts it down.
+type ExporterFactory func(context.Context, string) (sdkTrace.SpanExporter, error)
 
 // defaultSampleRate is the sample rate used by the default production sampler when none is set.
 const defaultSampleRate = 0.01
 
 // Default returns the default trace provider. Normally not required by an end user.
 // TraceProviders are not normally used, instead spans are done via the .../otel/trace/span package
-// and taken from a context. If your program does not take input from a base/rpc package,
+// and taken from a context. If your program does not receive a span from inbound instrumentation,
 // you may use this to supply an initial span to a context.
 //
 // Example:
@@ -105,15 +97,16 @@ func Set(tp *sdkTrace.TracerProvider) {
 // instead of creating one. The provider is registered as the OTEL global tracer provider with the W3C TraceContext
 // propagator. If disable is true, no provider is created or registered. If sampleRate is not set, 0.01 is used.
 func Init(disable bool, sampleRate isset.Float64) error {
-	i := newIniter(os.Getenv(envvar.TracingEndpoint), disable, sampleRate)
+	return InitWithExporter(disable, sampleRate, nil)
+}
 
-	var err error
-	once.Do(
-		func() {
-			err = i.Init()
-		},
-	)
-	return err
+// InitWithExporter is like Init but can export spans when TracingEndpoint is set. Both share the same initialization.
+func InitWithExporter(disable bool, sampleRate isset.Float64, factory ExporterFactory) error {
+	once.Do(func() {
+		i := newIniter(os.Getenv(envvar.TracingEndpoint), disable, sampleRate, factory)
+		initErr = i.Init()
+	})
+	return initErr
 }
 
 // initer is a helper struct to initialize the trace package.
@@ -131,18 +124,20 @@ type initer struct {
 }
 
 // newIniter creates a new initer.
-func newIniter(endpoint string, disable bool, sampleRate isset.Float64) initer {
+func newIniter(endpoint string, disable bool, sampleRate isset.Float64, factory ExporterFactory) initer {
 	rate := defaultSampleRate
 	if sampleRate.IsSet() {
 		rate = sampleRate.V()
 	}
 
 	return initer{
-		env:              detect.Env(),
-		disable:          disable,
-		endpoint:         endpoint,
-		sampleRate:       rate,
-		prodProvider:     prodProvider,
+		env:        detect.Env(),
+		disable:    disable,
+		endpoint:   endpoint,
+		sampleRate: rate,
+		prodProvider: func(ctx context.Context, endpoint string, rate float64) (*sdkTrace.TracerProvider, error) {
+			return prodProvider(ctx, endpoint, rate, factory)
+		},
 		localProvider:    localProvider,
 		setTraceProvider: otel.SetTracerProvider,
 		setPropagator:    otel.SetTextMapPropagator,
@@ -195,13 +190,9 @@ func (i *initer) newProvider() (*sdkTrace.TracerProvider, error) {
 	return tp, nil
 }
 
-// If the OpenTelemetry Collector is running on a kubernetes cluster (AKS, GKE, EKS, etc.),
-// it should be accessible through "opentelemetry-collector.<namespace>.svc.cluster.local:<port>".
-func prodProvider(ctx context.Context, endpoint string, sampleRate float64) (*sdkTrace.TracerProvider, error) {
-	// If the OpenTelemetry Collector is running on a kubernetes cluster (AKS, GKE, EKS, etc.),
-	// it should be accessible through "opentelemetry-collector.<namespace>.svc.cluster.local:<port>".
-	if endpoint == "" {
-		return nil, fmt.Errorf("trace.prodProvider: endpoint is empty")
+func prodProvider(ctx context.Context, endpoint string, sampleRate float64, factory ExporterFactory) (*sdkTrace.TracerProvider, error) {
+	if factory == nil {
+		return nil, fmt.Errorf("TracingEndpoint is set but no exporter is configured; use init.WithTraceExporterFactory or init.WithTraceProvider")
 	}
 
 	res, err := resources(ctx)
@@ -209,42 +200,12 @@ func prodProvider(ctx context.Context, endpoint string, sampleRate float64) (*sd
 		return nil, fmt.Errorf("failed to create opentelemetry resource: %w", err)
 	}
 
-	creds := insecure.NewCredentials()
-	if useTLS, _ := strconv.ParseBool(os.Getenv(envvar.TracingTLS)); useTLS {
-		creds = credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
-	}
-	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(creds))
+	exp, err := factory(ctx, endpoint)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create gRPC connection to OTEL collector: %w", err)
+		return nil, fmt.Errorf("create trace exporter: %w", err)
 	}
-
-	// Wait up to connTimeout for the connection to be ready. Not reaching the collector is not fatal: the gRPC
-	// client keeps reconnecting with backoff and spans start flowing once the collector is reachable, so we only log.
-	waitCtx, cancel := context.WithTimeout(ctx, connTimeout)
-	defer cancel()
-	conn.Connect()
-	for {
-		state := conn.GetState()
-		if state == connectivity.Ready {
-			break
-		}
-		if !conn.WaitForStateChange(waitCtx, state) {
-			break
-		}
-	}
-	if state := conn.GetState(); state != connectivity.Ready {
-		log.Default().Error(
-			"could not connect to the OTEL collector, traces will be dropped until it is reachable",
-			"endpoint", endpoint,
-			"waited", connTimeout,
-			"state", state.String(),
-		)
-	}
-
-	// Set up a trace exporter
-	exp, err := otlptracegrpc.New(ctx, otlptracegrpc.WithGRPCConn(conn))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create otel trace exporter: %w", err)
+	if exp == nil {
+		return nil, fmt.Errorf("trace exporter factory returned a nil exporter")
 	}
 
 	s := sampler.DefaultSampler(sampleRate)

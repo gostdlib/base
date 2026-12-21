@@ -11,6 +11,33 @@ import (
 	"github.com/gostdlib/base/retry/exponential"
 )
 
+func TestLegacyPermanentError(t *testing.T) {
+	legacy := errors.New("permanent error")
+	for _, err := range []error{legacy, fmt.Errorf("operation: %w", legacy), errors.Join(errors.New("other"), legacy)} {
+		b := exponential.Must(exponential.New(exponential.WithTesting(), exponential.WithErrTransformer(func(error) error { return err })))
+		attempts := 0
+		got := b.Retry(t.Context(), func(context.Context, exponential.Record) error {
+			attempts++
+			return errors.New("transient")
+		}, exponential.WithMaxAttempts(2))
+		if attempts != 1 || !errors.Is(got, err) || !errors.Is(got, legacy) || !errors.Is(got, exponential.ErrPermanent) || got.Error() != err.Error() {
+			t.Errorf("Retry(%v) = %v after %d attempts; want both permanent identities after one attempt", err, got, attempts)
+		}
+	}
+
+	for _, transient := range []error{errors.New("not a permanent error"), exponential.ErrRetryAfter{Time: time.Now()}} {
+		b := exponential.Must(exponential.New(exponential.WithTesting()))
+		if err := b.Retry(t.Context(), func(_ context.Context, r exponential.Record) error {
+			if r.Attempt == 1 {
+				return transient
+			}
+			return nil
+		}, exponential.WithMaxAttempts(2)); err != nil {
+			t.Errorf("Retry treated %v as a permanent error: %v", transient, err)
+		}
+	}
+}
+
 func TestWithPolicyRejectsBadFloats(t *testing.T) {
 	t.Parallel()
 

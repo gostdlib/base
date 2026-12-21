@@ -1,12 +1,31 @@
 package init
 
 import (
+	"context"
 	"testing"
 
 	"github.com/gostdlib/base/values/isset"
 	"github.com/kylelemons/godebug/pretty"
 	sdkTrace "go.opentelemetry.io/otel/sdk/trace"
 )
+
+func TestExporterOptions(t *testing.T) {
+	factory := func(context.Context, string) (sdkTrace.SpanExporter, error) { panic("not called during setup") }
+	for _, conflict := range []Option{WithDisableTrace(), WithTraceProvider(sdkTrace.NewTracerProvider())} {
+		for _, opts := range [][]Option{{WithTraceExporterFactory(factory), conflict}, {conflict, WithTraceExporterFactory(factory)}} {
+			if _, err := resolveOptions(opts); err == nil {
+				t.Fatal("accepted conflicting trace exporter options")
+			}
+		}
+	}
+	if _, err := resolveOptions([]Option{WithTraceExporterFactory(nil)}); err == nil {
+		t.Fatal("accepted a nil exporter factory")
+	}
+	opts, err := resolveOptions([]Option{WithTraceSampleRate(0), WithTraceExporterFactory(factory)})
+	if err != nil || opts.newSpanExporter == nil || !opts.sampleRate.IsSet() {
+		t.Fatalf("factory with explicit zero sample rate: %+v, %v", opts, err)
+	}
+}
 
 func TestResolveOptions(t *testing.T) {
 	t.Parallel()

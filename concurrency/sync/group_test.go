@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Azure/retry/exponential"
+	"github.com/gostdlib/base/retry/exponential"
 )
 
 // TestGroupBackoff checks that a job retried with a backoff is accounted for once and that only its final error is
