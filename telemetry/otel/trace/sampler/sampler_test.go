@@ -4,14 +4,17 @@ import (
 	"context"
 	"testing"
 
-	grpcContext "github.com/gostdlib/base/context/grpc"
 	internalCtx "github.com/gostdlib/base/internal/context"
-	grpcFilter "github.com/gostdlib/base/telemetry/otel/trace/sampler/filters/grpc"
 
 	"github.com/kylelemons/godebug/pretty"
 	"go.opentelemetry.io/otel/sdk/trace"
 	sdkTrace "go.opentelemetry.io/otel/sdk/trace"
 )
+
+type testFilter string
+type testFilterKey struct{}
+
+func (f testFilter) Match(ctx context.Context) bool { return ctx.Value(testFilterKey{}) == f }
 
 func TestAddFilters(t *testing.T) {
 	t.Parallel()
@@ -20,9 +23,9 @@ func TestAddFilters(t *testing.T) {
 	// other tests use AddFilters() for basic adding without issue.
 
 	filters := []Filter{
-		grpcFilter.Matcher{Op: "hello"}.MustCompile(),
-		grpcFilter.Matcher{Op: "world"}.MustCompile(),
-		grpcFilter.Matcher{Op: "sunshine"}.MustCompile(),
+		testFilter("hello"),
+		testFilter("world"),
+		testFilter("sunshine"),
 	}
 
 	f, err := New(sdkTrace.NeverSample())
@@ -43,12 +46,12 @@ func TestReplaceFilters(t *testing.T) {
 	t.Parallel()
 
 	filtersA := []Filter{
-		grpcFilter.Matcher{Op: "hello"}.MustCompile(),
-		grpcFilter.Matcher{Op: "world"}.MustCompile(),
+		testFilter("hello"),
+		testFilter("world"),
 	}
 	filtersB := []Filter{
-		grpcFilter.Matcher{Op: "sunshine"}.MustCompile(),
-		grpcFilter.Matcher{Op: "hello"}.MustCompile(),
+		testFilter("sunshine"),
+		testFilter("hello"),
 	}
 
 	f, err := New(sdkTrace.NeverSample())
@@ -90,10 +93,10 @@ func TestShouldSample(t *testing.T) {
 		{
 			name: "filter match",
 			filters: []Filter{
-				grpcFilter.Matcher{Op: ".*(hello).*"}.MustCompile(),
+				testFilter("hello"),
 			},
 			params: trace.SamplingParameters{
-				ParentContext: grpcContext.SetMetadata(context.Background(), grpcContext.Metadata{Op: "blahelloabba"}),
+				ParentContext: context.WithValue(context.Background(), testFilterKey{}, testFilter("hello")),
 			},
 			want: sdkTrace.SamplingResult{
 				Decision: sdkTrace.RecordAndSample,

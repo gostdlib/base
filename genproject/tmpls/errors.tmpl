@@ -19,27 +19,11 @@ func (c Category) Category() string {
 	return c.String()
 }
 
-// Uncomment if you want to convert a category to a grpc status code.
-/*
-// Code returns the gRPC status code for the category.
-func (c Category) Code() codes.Code {
-	return catToCode[c]
-}
-*/
-
 const (
 	// CatUnknown represents an unknown category. This should not be used.
 	CatUnknown Category = Category(0) // Unknown
 	// ADD YOUR OWN CATEGORIES HERE
 )
-
-// Also uncomment if you want to convert a category to a grpc status code.
-/*
-// catToCode maps a Category to a gRPC status code.
-var catToCode = map[Category]codes.Code{
-	CatUnknown:           codes.Unknown,
-}
-*/
 
 //go:generate go tool github.com/gostdlib/base/values/generators/stringer -type=Type -linecomment
 

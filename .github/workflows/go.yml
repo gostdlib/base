@@ -40,6 +40,17 @@ jobs:
       - name: Build
         run: go build -v ./...
 
+      - name: Keep transport dependencies out of base
+        env:
+          GOWORK: "off"
+        run: |
+          go mod tidy -diff
+          deps=$(go list -deps -test ./... tool && go mod graph)
+          if grep -E '(^|/)(grpc([@/[:space:]-]|$)|otelgrpc([@/[:space:]]|$)|otlptracegrpc([@/[:space:]]|$))|github\.com/Azure/retry([@/[:space:]]|$)' <<< "$deps"; then
+            echo "Unexpected transport or legacy retry dependency"
+            exit 1
+          fi
+
       - name: Test
         run: go test -v -timeout 20m ./...
 

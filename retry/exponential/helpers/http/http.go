@@ -67,29 +67,7 @@ package http
 import (
 	"io"
 	nethttp "net/http"
-
-	"github.com/Azure/retry/exponential/helpers/http"
 )
-
-// Transformer provides an ErrTransformer method that can be used to detect non-retriable errors.
-// The following codes are retriable: StatusRequestTimeout, StatusConflict, StatusLocked, StatusTooEarly,
-// StatusTooManyRequests, StatusInternalServerError and StatusGatewayTimeout.
-// Any other code is not.
-type Transformer = http.Transformer
-
-// RespToErr allows you to inspect a Response and determine if the result is really an error.
-// If you want to make that type of error non-retriable, wrap the error with errors.ErrPermanent, like
-// so: return fmt.Errorf("had some error condition: %w", errors.ErrPermanent) . This should return
-// nil if the Response was fine. The Response comes from a remote server, so bound any read of the Body.
-//
-// Unlike http.Client.Do(), Transformer.RespToErr() returns a non-nil *http.Response with a non-nil
-// error when a RespToErr finds an error, and it does not close the Body. Wrap the call with CloseOnErr().
-type RespToErr = http.RespToErr
-
-// New returns a new Transformer. This implements exponential.ErrTransformer with the method ErrTransformer.
-func New(respToErrs ...RespToErr) *Transformer {
-	return http.New(respToErrs...)
-}
 
 // closeOnErrDrainLimit bounds how much of a failed Response.Body is read so the connection can be reused.
 const closeOnErrDrainLimit = 64 << 10

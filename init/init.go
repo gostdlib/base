@@ -270,7 +270,8 @@ type initOpts struct {
 	// disableTrace turns off tracing entirely. It cannot be combined with traceProvider or sampleRate.
 	disableTrace bool
 	// traceProvider replaces the default trace provider. It cannot be combined with disableTrace or sampleRate.
-	traceProvider *sdkTrace.TracerProvider
+	traceProvider   *sdkTrace.TracerProvider
+	newSpanExporter trace.ExporterFactory
 	// sampleRate is the sample rate for the default trace provider. It cannot be combined with disableTrace or
 	// traceProvider. If not set, the trace package's default rate is used.
 	sampleRate isset.Float64
@@ -279,6 +280,8 @@ type initOpts struct {
 // validate checks the options for settings that cannot be used together.
 func (o initOpts) validate() error {
 	switch {
+	case o.newSpanExporter != nil && (o.disableTrace || o.traceProvider != nil):
+		return fmt.Errorf("cannot use WithTraceExporterFactory with WithDisableTrace or WithTraceProvider")
 	case o.disableTrace && o.traceProvider != nil:
 		return fmt.Errorf("cannot use WithDisableTrace and WithTraceProvider together")
 	case o.disableTrace && o.sampleRate.IsSet():
@@ -347,7 +350,7 @@ func WithMeterProvider(m metric.MeterProvider) Option {
 }
 
 // WithDisableTrace disables tracing for the service in every environment. No trace provider is created or
-// registered as the OTEL global. You cannot use this with WithTraceProvider or WithTraceSampleRate or it will
+// registered as the OTEL global. You cannot use this with WithTraceProvider, WithTraceExporterFactory or WithTraceSampleRate or it will
 // cause a panic.
 func WithDisableTrace() Option {
 	return func(opts *initOpts) error {
@@ -356,18 +359,26 @@ func WithDisableTrace() Option {
 	}
 }
 
-// WithTraceProvider sets the trace provider to use for the service. By default this will
-// be created for you. If the environment variable "TracingEndpoint" is set, this will be
-// used to send traces to the OTEL provider endpoint. Otherwise it uses the stdout exporter
-// that is set to use stderr. The provider is registered as the OTEL global tracer provider with the
-// W3C TraceContext propagator and is shut down by Close(). The provider cannot be nil. You cannot use this with
-// WithTraceSampleRate or WithDisableTrace or it will cause a panic.
+// WithTraceProvider supplies a tracer provider instead of creating one. It is registered as the OTEL global with
+// the W3C TraceContext propagator and shut down by Close(). It cannot be combined with any other trace option.
 func WithTraceProvider(t *sdkTrace.TracerProvider) Option {
 	return func(opts *initOpts) error {
 		if t == nil {
 			return fmt.Errorf("WithTraceProvider: provider cannot be nil")
 		}
 		opts.traceProvider = t
+		return nil
+	}
+}
+
+// WithTraceExporterFactory configures the transport for TracingEndpoint. The factory is called only when an endpoint
+// is set and a provider needs to be created. It may be combined with WithTraceSampleRate.
+func WithTraceExporterFactory(factory trace.ExporterFactory) Option {
+	return func(opts *initOpts) error {
+		if factory == nil {
+			return fmt.Errorf("WithTraceExporterFactory: factory cannot be nil")
+		}
+		opts.newSpanExporter = factory
 		return nil
 	}
 }
@@ -456,7 +467,7 @@ type setup struct {
 	logMsgs []string
 
 	detectInit  func()
-	traceInit   func(bool, isset.Float64) error
+	traceInit   func(bool, isset.Float64, trace.ExporterFactory) error
 	metricsInit func(*resource.Resource, uint16) error
 
 	// rebind is set by packageInits when this Service() call replaced a meter provider that was installed earlier in
@@ -472,7 +483,7 @@ func newSetup(args InitArgs, opts initOpts) setup {
 		inits: initReg.values,
 
 		detectInit:  detect.Init,
-		traceInit:   trace.Init,
+		traceInit:   trace.InitWithExporter,
 		metricsInit: metrics.Init,
 	}
 }
@@ -523,7 +534,7 @@ func (s setup) packageInits() (stateFn, error) {
 	if s.opts.traceProvider != nil {
 		trace.Set(s.opts.traceProvider)
 	}
-	if err := s.traceInit(s.opts.disableTrace, s.opts.sampleRate); err != nil {
+	if err := s.traceInit(s.opts.disableTrace, s.opts.sampleRate, s.opts.newSpanExporter); err != nil {
 		return nil, err
 	}
 	rsc, err := resource.New(

@@ -133,11 +133,11 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/Azure/retry/exponential"
 	"github.com/gostdlib/base/concurrency/sync"
 	goctx "github.com/gostdlib/base/context"
 	ictx "github.com/gostdlib/base/internal/context"
 	ierr "github.com/gostdlib/base/internal/errors"
+	"github.com/gostdlib/base/retry/exponential"
 	"github.com/gostdlib/base/telemetry/log"
 	"github.com/gostdlib/base/telemetry/otel/trace/span"
 

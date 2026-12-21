@@ -4,24 +4,20 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log/slog"
-	"net"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gostdlib/base/env/detect"
-	"github.com/gostdlib/base/telemetry/log"
 	"github.com/gostdlib/base/values/isset"
 	"github.com/kylelemons/godebug/pretty"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdkTrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
-	"google.golang.org/grpc"
 )
 
 func TestIniter(t *testing.T) {
@@ -204,106 +200,40 @@ func TestNewIniter(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		i := newIniter("", false, test.sampleRate)
+		i := newIniter("", false, test.sampleRate, nil)
 		if i.sampleRate != test.wantSampleRate {
 			t.Errorf("TestNewIniter(%s): got sampleRate == %v, want sampleRate == %v", test.name, i.sampleRate, test.wantSampleRate)
 		}
 	}
 }
 
-// errorCounter is a slog.Handler that counts records at slog.LevelError or above.
-type errorCounter struct {
-	n *atomic.Int64
-}
-
-func (h errorCounter) Enabled(context.Context, slog.Level) bool { return true }
-
-func (h errorCounter) Handle(_ context.Context, r slog.Record) error {
-	if r.Level >= slog.LevelError {
-		h.n.Add(1)
+func TestCollectorExporterFactory(t *testing.T) {
+	const endpoint = "collector:4317"
+	i := newIniter(endpoint, false, isset.Float64{}.Set(1), nil)
+	if _, err := i.newProvider(); err == nil || !strings.Contains(err.Error(), "WithTraceExporterFactory") {
+		t.Fatalf("expected actionable error for missing exporter; got %v", err)
 	}
-	return nil
-}
 
-func (h errorCounter) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h errorCounter) WithGroup(string) slog.Handler      { return h }
-
-func TestProdProvider(t *testing.T) {
-	// Sequential: mutates the package-level connTimeout and the default logger.
-	ctx := t.Context()
-
-	// An address nothing listens on: reserve a port, then release it.
-	dead, err := net.Listen("tcp", "localhost:0")
+	exp := tracetest.NewInMemoryExporter()
+	factory := func(_ context.Context, got string) (sdkTrace.SpanExporter, error) {
+		if got != endpoint {
+			t.Fatalf("factory got endpoint %q, want %q", got, endpoint)
+		}
+		return exp, nil
+	}
+	i = newIniter(endpoint, false, isset.Float64{}.Set(1), factory)
+	tp, err := i.newProvider()
 	if err != nil {
-		t.Fatalf("TestProdProvider: net.Listen: %s", err)
+		t.Fatal(err)
 	}
-	deadAddr := dead.Addr().String()
-	dead.Close()
-
-	lis, err := net.Listen("tcp", "localhost:0")
-	if err != nil {
-		t.Fatalf("TestProdProvider: net.Listen: %s", err)
+	defer tp.Shutdown(t.Context())
+	_, span := tp.Tracer("test").Start(t.Context(), "factory span")
+	span.End()
+	if err := tp.ForceFlush(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-
-	grpcServer := grpc.NewServer()
-	go grpcServer.Serve(lis)
-	defer grpcServer.Stop()
-
-	origTimeout := connTimeout
-	origLog := log.Default()
-	t.Cleanup(
-		func() {
-			connTimeout = origTimeout
-			log.Set(origLog)
-		},
-	)
-	connTimeout = 1 * time.Second
-
-	tests := []struct {
-		name         string
-		endpoint     string
-		wantErr      bool
-		wantErrorLog bool
-	}{
-		{
-			name:    "Error: empty endpoint",
-			wantErr: true,
-		},
-		{
-			name:         "Success: unreachable endpoint still returns a provider and logs an error",
-			endpoint:     deadAddr,
-			wantErrorLog: true,
-		},
-		{
-			name:     "Success: reachable endpoint",
-			endpoint: lis.Addr().String(),
-		},
-	}
-
-	for _, test := range tests {
-		errLogs := &atomic.Int64{}
-		log.Set(slog.New(errorCounter{n: errLogs}))
-
-		tp, err := prodProvider(ctx, test.endpoint, 0.1)
-		switch {
-		case err == nil && test.wantErr:
-			t.Errorf("TestProdProvider(%s): got err == nil, want err != nil", test.name)
-			continue
-		case err != nil && !test.wantErr:
-			t.Errorf("TestProdProvider(%s): got err == %v, want err == nil", test.name, err)
-			continue
-		case err != nil:
-			continue
-		}
-		if tp == nil {
-			t.Errorf("TestProdProvider(%s): got nil provider, want non-nil", test.name)
-			continue
-		}
-		tp.Shutdown(ctx)
-
-		if gotErrorLog := errLogs.Load() > 0; gotErrorLog != test.wantErrorLog {
-			t.Errorf("TestProdProvider(%s): got error logged == %v, want %v", test.name, gotErrorLog, test.wantErrorLog)
-		}
+	if spans := exp.GetSpans(); len(spans) != 1 || spans[0].Name != "factory span" {
+		t.Fatalf("unexpected exported spans: %v", spans)
 	}
 }
 

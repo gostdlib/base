@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/Azure/retry/exponential"
+	"github.com/gostdlib/base/retry/exponential"
 
 	"github.com/tailscale/hujson"
 

@@ -2,8 +2,8 @@
 Package exponential provides an exponential backoff mechanism. Most useful when setting a single policy
 for all retries within a package or set of packages.
 
-THIS IS A TYPE ALIASED VERSION OF github.com/Azure/retry/exponential. IT IS NOT A FORK.
-They are type compatible.
+The implementation is derived from Azure/retry revision 3a6893b45f6d (see LICENSE).
+Its types and error sentinels are owned by this package.
 
 This package comes with a default policy, but can be customized for your own needs.
 
@@ -202,23 +202,5 @@ Example: Test a function that eventually fails with permanent error
 		return nil
 	}
 	cancel()
-
-Example: Test a function around a gRPC call that fails on certain status codes using an ErrTransformer
-
-	boff := exponential.New(
-		WithErrTransformer(grpc.New()), // find this in the helpers sub-package
-	)
-
-	ctx, cancel := context.WithTimeout(parentCtx, 1*time.Minute)
-
-	req := &pb.HelloRequest{Name: "John"}
-	var resp *pb.HelloReply{}
-
-	err := boff.Retry(ctx, func(ctx context.Context, r Record) error {
-		var err error
-		resp, err = client.Call(ctx, req)
-		return err
-	})
-	cancel() // Always cancel the context when done to avoid lingering goroutines.
 */
 package exponential

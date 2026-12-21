@@ -4,6 +4,7 @@ import (
 	"log/slog"
 
 	goinit "github.com/gostdlib/base/init"
+	"github.com/gostdlib/base/telemetry/otel/trace"
 	"go.opentelemetry.io/otel/metric"
 	sdkTrace "go.opentelemetry.io/otel/sdk/trace"
 )
@@ -88,20 +89,21 @@ func WithMeterProvider(m metric.MeterProvider) Option {
 }
 
 // WithDisableTrace disables tracing for the service in every environment. No trace provider is created or
-// registered as the OTEL global. You cannot use this with WithTraceProvider or WithTraceSampleRate or it will
+// registered as the OTEL global. You cannot use this with WithTraceProvider, WithTraceExporterFactory or WithTraceSampleRate or it will
 // cause a panic.
 func WithDisableTrace() Option {
     return goinit.WithDisableTrace()
 }
 
-// WithTraceProvider sets the trace provider to use for the service. By default this will
-// be created for you. If the environment variable "TracingEndpoint" is set, this will be
-// used to send traces to the OTEL provider endpoint. Otherwise it uses the stdout exporter
-// that is set to use stderr. The provider is registered as the OTEL global tracer provider with the
-// W3C TraceContext propagator and is shut down by Close(). The provider cannot be nil. You cannot use this with
-// WithTraceSampleRate or WithDisableTrace or it will cause a panic.
+// WithTraceProvider supplies a tracer provider instead of creating one. It is registered as the OTEL global with
+// the W3C TraceContext propagator and shut down by Close(). It cannot be combined with any other trace option.
 func WithTraceProvider(t *sdkTrace.TracerProvider) Option {
     return goinit.WithTraceProvider(t)
+}
+
+// WithTraceExporterFactory configures the transport for TracingEndpoint. It may be combined with WithTraceSampleRate.
+func WithTraceExporterFactory(factory trace.ExporterFactory) Option {
+    return goinit.WithTraceExporterFactory(factory)
 }
 
 // WithTraceSampleRate sets the sample rate for traces. This only applies if using the default trace provider

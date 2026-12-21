@@ -536,7 +536,6 @@ func main() {
 | `values/generators/union` | Type-safe union (sum) type generator |
 | `values/generators/stringer` | `String()`/JSON generator for enum types |
 | `retry/exponential` | Exponential backoff retries |
-| `rpc/grpc` | gRPC client/server helpers |
 | `statemachine` | State machine with OTEL integration |
 | `genproject` | Project scaffolding tool |
 
