@@ -4,15 +4,19 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gostdlib/base/env/detect"
+	"github.com/gostdlib/base/telemetry/log"
 	"github.com/gostdlib/base/values/isset"
 	"github.com/kylelemons/godebug/pretty"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdkTrace "go.opentelemetry.io/otel/sdk/trace"
@@ -111,6 +115,14 @@ func TestIniter(t *testing.T) {
 			localProvider: localProviderOk,
 			wantGlobals:   true,
 		},
+		{
+			name:          "Success: in non-prod with an endpoint set, the prod provider is registered",
+			env:           nonProdEnv,
+			endpoint:      "endpoint",
+			prodProvider:  prodProviderOk,
+			localProvider: localProviderErr,
+			wantGlobals:   true,
+		},
 	}
 
 	for _, test := range tests {
@@ -199,13 +211,38 @@ func TestNewIniter(t *testing.T) {
 	}
 }
 
+// errorCounter is a slog.Handler that counts records at slog.LevelError or above.
+type errorCounter struct {
+	n *atomic.Int64
+}
+
+func (h errorCounter) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h errorCounter) Handle(_ context.Context, r slog.Record) error {
+	if r.Level >= slog.LevelError {
+		h.n.Add(1)
+	}
+	return nil
+}
+
+func (h errorCounter) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h errorCounter) WithGroup(string) slog.Handler      { return h }
+
 func TestProdProvider(t *testing.T) {
-	// Sequential: mutates the package-level connTimeout.
-	ctx := context.Background()
+	// Sequential: mutates the package-level connTimeout and the default logger.
+	ctx := t.Context()
+
+	// An address nothing listens on: reserve a port, then release it.
+	dead, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatalf("TestProdProvider: net.Listen: %s", err)
+	}
+	deadAddr := dead.Addr().String()
+	dead.Close()
 
 	lis, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
-		panic(err)
+		t.Fatalf("TestProdProvider: net.Listen: %s", err)
 	}
 
 	grpcServer := grpc.NewServer()
@@ -213,35 +250,41 @@ func TestProdProvider(t *testing.T) {
 	defer grpcServer.Stop()
 
 	origTimeout := connTimeout
+	origLog := log.Default()
 	t.Cleanup(
 		func() {
 			connTimeout = origTimeout
+			log.Set(origLog)
 		},
 	)
 	connTimeout = 1 * time.Second
 
 	tests := []struct {
-		name     string
-		endpoint string
-		wantErr  bool
+		name         string
+		endpoint     string
+		wantErr      bool
+		wantErrorLog bool
 	}{
 		{
-			name:    "empty endpoint",
+			name:    "Error: empty endpoint",
 			wantErr: true,
 		},
 		{
-			name:     "with bad endpoint",
-			endpoint: "localhost:4317",
-			wantErr:  true,
+			name:         "Success: unreachable endpoint still returns a provider and logs an error",
+			endpoint:     deadAddr,
+			wantErrorLog: true,
 		},
 		{
-			name:     "Success",
+			name:     "Success: reachable endpoint",
 			endpoint: lis.Addr().String(),
 		},
 	}
 
 	for _, test := range tests {
-		_, err := prodProvider(ctx, test.endpoint, 0.1)
+		errLogs := &atomic.Int64{}
+		log.Set(slog.New(errorCounter{n: errLogs}))
+
+		tp, err := prodProvider(ctx, test.endpoint, 0.1)
 		switch {
 		case err == nil && test.wantErr:
 			t.Errorf("TestProdProvider(%s): got err == nil, want err != nil", test.name)
@@ -251,6 +294,15 @@ func TestProdProvider(t *testing.T) {
 			continue
 		case err != nil:
 			continue
+		}
+		if tp == nil {
+			t.Errorf("TestProdProvider(%s): got nil provider, want non-nil", test.name)
+			continue
+		}
+		tp.Shutdown(ctx)
+
+		if gotErrorLog := errLogs.Load() > 0; gotErrorLog != test.wantErrorLog {
+			t.Errorf("TestProdProvider(%s): got error logged == %v, want %v", test.name, gotErrorLog, test.wantErrorLog)
 		}
 	}
 }
@@ -307,7 +359,12 @@ func TestResources(t *testing.T) {
 		resource.WithOS(),
 		resource.WithContainer(),
 		resource.WithHost(),
-		resource.WithProcess(),
+		resource.WithProcessPID(),
+		resource.WithProcessExecutableName(),
+		resource.WithProcessExecutablePath(),
+		resource.WithProcessRuntimeName(),
+		resource.WithProcessRuntimeVersion(),
+		resource.WithProcessRuntimeDescription(),
 	)
 	if err != nil {
 		panic(err)
@@ -320,5 +377,11 @@ func TestResources(t *testing.T) {
 
 	if diff := pretty.Compare(want, got); diff != "" {
 		t.Errorf("TestResources: -want/+got:\n%s", diff)
+	}
+
+	for _, k := range []attribute.Key{"process.command_args", "process.owner"} {
+		if _, ok := got.Set().Value(k); ok {
+			t.Errorf("TestResources: resource must not contain %s", k)
+		}
 	}
 }

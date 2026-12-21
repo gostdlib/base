@@ -5,6 +5,8 @@
 package shardmap
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"runtime"
@@ -239,9 +241,14 @@ func TestClear(t *testing.T) {
 // internal count accounting so callers can keep their own item counters symmetric with Len(). There is no
 // runtime.AddCleanup at the shardmap level, so a collected bucket is stable and the nil-replace case is deterministic.
 func TestSetIfNil(t *testing.T) {
+	failing := func(ctx context.Context, k string) error { return errors.New("deleter failed") }
+	succeeding := func(ctx context.Context, k string) error { return nil }
 	tests := []struct {
-		name      string
-		setup     func(name string, m *Map[string, int]) *int
+		name  string
+		setup func(name string, m *Map[string, int]) *int
+		// write, if set, runs between Gen and SetIfNil, like a write racing a fill. The store must then be refused
+		// without a Prev, as the loaded value may predate the write.
+		write     func(name string, m *Map[string, int])
 		wantSetOk bool
 		wantFresh bool
 		wantLen   int
@@ -281,6 +288,54 @@ func TestSetIfNil(t *testing.T) {
 			wantFresh: false,
 			wantLen:   1,
 		},
+		{
+			name:  "Success: store after a Delete of the missing key is refused",
+			setup: func(name string, m *Map[string, int]) *int { return nil },
+			write: func(name string, m *Map[string, int]) { m.Delete(t.Context(), "key", nil) },
+		},
+		{
+			name:  "Success: store after a Delete whose deleter failed is refused",
+			setup: func(name string, m *Map[string, int]) *int { return nil },
+			write: func(name string, m *Map[string, int]) { m.Delete(t.Context(), "key", failing) },
+		},
+		{
+			name:  "Success: store after a Set whose value was collected is refused",
+			setup: func(name string, m *Map[string, int]) *int { return nil },
+			write: func(name string, m *Map[string, int]) {
+				func() {
+					v := 1
+					m.Set(t.Context(), "key", &v, nil, time.Time{})
+				}()
+				if !gcUntil(func() bool { _, ok := m.Get("key"); return !ok }) {
+					t.Fatalf("TestSetIfNil(%s): Set value never collected, cannot exercise a store over it", name)
+				}
+			},
+			wantLen: 1,
+		},
+		{
+			// The value is past its maxTTL, so Get misses and a fill would run, while the eviction runs the deleter.
+			name: "Success: store after a maxTTL eviction with a deleter is refused",
+			setup: func(name string, m *Map[string, int]) *int {
+				v := 1
+				m.Set(t.Context(), "key", &v, nil, time.Now().Add(-time.Second))
+				return &v
+			},
+			write: func(name string, m *Map[string, int]) {
+				m.DeleteIfMaxTTL(t.Context(), "key", time.Now(), succeeding)
+			},
+		},
+		{
+			name: "Success: store after a maxTTL eviction whose deleter failed is refused",
+			setup: func(name string, m *Map[string, int]) *int {
+				v := 1
+				m.Set(t.Context(), "key", &v, nil, time.Now().Add(-time.Second))
+				return &v
+			},
+			write: func(name string, m *Map[string, int]) {
+				m.DeleteIfMaxTTL(t.Context(), "key", time.Now(), failing)
+			},
+			wantLen: 1,
+		},
 	}
 
 	for _, test := range tests {
@@ -288,7 +343,11 @@ func TestSetIfNil(t *testing.T) {
 		keep := test.setup(test.name, m)
 
 		val := 42
-		res, err := m.SetIfNil(t.Context(), "key", &val, time.Time{})
+		gen := m.Gen("key")
+		if test.write != nil {
+			test.write(test.name, m)
+		}
+		res, err := m.SetIfNil(t.Context(), "key", &val, time.Time{}, gen)
 		existing, setOk, fresh := res.Prev, res.Ok, res.Fresh
 		if err != nil {
 			t.Fatalf("TestSetIfNil(%s): got err == %s, want err == nil", test.name, err)
@@ -305,7 +364,7 @@ func TestSetIfNil(t *testing.T) {
 		// When the store is refused because a live value is already present, existing must be that exact live pointer
 		// (the one the racing caller lost to). Otherwise the store happened and existing must be nil.
 		wantExisting := (*int)(nil)
-		if !test.wantSetOk {
+		if !test.wantSetOk && test.write == nil {
 			wantExisting = keep
 		}
 		if existing != wantExisting {
@@ -790,7 +849,7 @@ func TestDeDupeDeleteKeepsSharedRepresentative(t *testing.T) {
 			t.Fatalf("TestDeDupeDeleteKeepsSharedRepresentative(%s): Set key1: %v", test.name, err)
 		}
 		if test.key2ViaFiller {
-			if _, err := m.SetIfNil(t.Context(), "key2", p2, time.Time{}); err != nil {
+			if _, err := m.SetIfNil(t.Context(), "key2", p2, time.Time{}, m.Gen("key2")); err != nil {
 				t.Fatalf("TestDeDupeDeleteKeepsSharedRepresentative(%s): SetIfNil key2: %v", test.name, err)
 			}
 		} else {
@@ -1002,4 +1061,50 @@ func TestDeleteCollectedBucketReportsRemoved(t *testing.T) {
 	if got := m.Len(); got != 0 {
 		t.Errorf("TestDeleteCollectedBucketReportsRemoved: got Len()=%d, want 0", got)
 	}
+}
+
+// TestDeDupeTreeBoundedUnderChurn verifies the dedup tree does not accumulate nodes whose referents were collected.
+// Such nodes compare as nil and no longer sit where the order says, so deleting them by comparator misses; without a
+// rebuild the tree grows with every collected value.
+func TestDeDupeTreeBoundedUnderChurn(t *testing.T) {
+	type val struct {
+		n int
+		_ *byte // keeps val out of the tiny allocator so the GC collects it promptly
+	}
+	less := func(a, b weak.Pointer[val]) bool {
+		av, bv := a.Value(), b.Value()
+		switch {
+		case av == nil:
+			return bv != nil
+		case bv == nil:
+			return false
+		}
+		return av.n < bv.n
+	}
+	m := New[int, val](less)
+
+	const live = 2000
+	keep := make([]*val, live)
+	key := 0
+	for i := range keep {
+		keep[i] = &val{n: rand.Int()}
+		m.Set(t.Context(), key, keep[i], nil, time.Time{})
+		key++
+	}
+	for range 10 {
+		for range live {
+			m.Set(t.Context(), key, &val{n: rand.Int()}, nil, time.Time{})
+			key++
+		}
+		runtime.GC()
+		m.CleanShards()
+	}
+
+	m.treeMu.Lock()
+	nodes, refs := m.tree.Len(), len(m.refs)
+	m.treeMu.Unlock()
+	if nodes > 2*refs+treeRebuildSlack {
+		t.Errorf("TestDeDupeTreeBoundedUnderChurn: got %d tree nodes for %d referenced representatives", nodes, refs)
+	}
+	runtime.KeepAlive(keep)
 }

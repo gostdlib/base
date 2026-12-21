@@ -20,6 +20,8 @@ type QJob struct {
 
 	// submit is the submit the job was submitted.
 	submit time.Time
+	// ctx is the context passed to Queue.Submit. Its values are carried to the pool, but not its cancellation.
+	ctx context.Context
 }
 
 // queue implements the heap interface. We are using a custom generic heap instead of the stdlib.
@@ -68,6 +70,8 @@ func (p *queue) Pop(ctx context.Context) QJob {
 
 	n := len(p.jobs) - 1
 	job := p.jobs[n]
+	// Clear the vacated slot so the backing array does not keep the job's Work and ctx alive.
+	p.jobs[n] = QJob{}
 	p.jobs = p.jobs[0:n]
 	return job
 }
@@ -75,14 +79,18 @@ func (p *queue) Pop(ctx context.Context) QJob {
 // Queue represents a priority queue for jobs. This can be created from a Limited Pool via Queue().
 // If two jobs have the same priority, the job that was submitted first will be processed first.
 type Queue struct {
-	done        chan struct{}
-	running     atomic.Int64
-	queueLen    atomic.Int64
-	processWait sync.WaitGroup
-	size        chan struct{}
-	mu          sync.Mutex
-	next        chan QJob
-	pool        *Pool
+	done     chan struct{}
+	running  atomic.Int64
+	queueLen atomic.Int64
+	size     chan struct{}
+	mu       sync.Mutex
+	next     chan QJob
+	pool     *Pool
+
+	// pending is the number of submitted jobs that have not finished. Protected by mu.
+	pending int
+	// idle is closed when pending drops to 0 and replaced when it rises from 0. Protected by mu.
+	idle chan struct{}
 
 	queue *queue
 }
@@ -92,12 +100,15 @@ func newQueue(maxSize int, p *Pool) *Queue {
 	if maxSize < 1 {
 		panic("maxSize must be greater than 0")
 	}
+	idle := make(chan struct{})
+	close(idle)
 	d := &Queue{
 		queue: &queue{},
 		done:  make(chan struct{}),
 		size:  make(chan struct{}, maxSize),
 		next:  make(chan QJob, 1),
 		pool:  p,
+		idle:  idle,
 	}
 
 	Default().Submit(
@@ -122,27 +133,23 @@ func (d *Queue) QueueLen() int {
 	return int(d.queueLen.Load()) + len(d.next)
 }
 
-// Wait waits for the queue to empty and processing to be completed. This will return an
-// error if the context is canceled and will stop waiting. Otherwise the error will be nil.
+// Wait waits for the queue to empty and processing to be completed, so every job submitted before Wait was called has
+// finished. It is safe to call while other goroutines Submit: a job they submit is also waited on if it arrives before
+// the queue empties. This will return an error if the context is canceled and will stop waiting. Otherwise the error
+// will be nil.
 func (d *Queue) Wait(ctx context.Context) error {
-	done := make(chan struct{})
-
-	submitted := Default().Submit(
-		ctx,
-		func() {
-			d.processWait.Wait()
-			close(done)
-		},
-	)
-	if !submitted {
-		// ctx was canceled before the wait could be enqueued; done will never close.
+	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
+
+	d.mu.Lock()
+	idle := d.idle
+	d.mu.Unlock()
 
 	select {
 	case <-ctx.Done():
 		return context.Cause(ctx)
-	case <-done:
+	case <-idle:
 	}
 	return nil
 }
@@ -150,7 +157,8 @@ func (d *Queue) Wait(ctx context.Context) error {
 // Submit will submit a job to the queue. If the queue is full, it will block until there is room
 // in the queue or the context is canceled. A job with priority 0 will be assigned a default priority of 100.
 // Valid priority values are 1 - uint64Max. Higher priority jobs (highest being uint64Max) will be
-// processed first.
+// processed first. Once Submit returns nil the job will run even if ctx is canceled afterwards; ctx's values (not its
+// cancellation) are passed on when the job is handed to the pool.
 func (d *Queue) Submit(ctx context.Context, job QJob) error {
 	if job.Work == nil {
 		return errors.New("job has no work")
@@ -159,6 +167,7 @@ func (d *Queue) Submit(ctx context.Context, job QJob) error {
 		job.Priority = 100
 	}
 	job.submit = time.Now()
+	job.ctx = ctx
 
 	select {
 	case <-ctx.Done():
@@ -167,9 +176,12 @@ func (d *Queue) Submit(ctx context.Context, job QJob) error {
 	}
 
 	d.queueLen.Add(1)
-	d.processWait.Add(1)
 
 	d.mu.Lock()
+	if d.pending == 0 {
+		d.idle = make(chan struct{})
+	}
+	d.pending++
 	heap.Push(ctx, d.queue, job)
 	if len(d.next) == 0 && d.queue.Len() != 0 {
 		d.next <- heap.Pop(ctx, d.queue)
@@ -205,11 +217,24 @@ func (d *Queue) doWork() {
 
 		f := func() {
 			d.running.Add(1)
+			defer d.jobDone()
+			defer d.running.Add(-1)
 			job.Work()
-			d.running.Add(-1)
-			d.processWait.Done()
 		}
 
-		d.pool.Submit(context.Background(), f)
+		// The job was accepted by Submit, so a later cancellation of the submitter's ctx must not drop it.
+		// WithoutCancel keeps the ctx's values (span context, baggage) for the pool's metrics.
+		d.pool.Submit(context.WithoutCancel(job.ctx), f)
+	}
+}
+
+// jobDone marks a submitted job as finished and wakes Wait() callers when no jobs remain.
+func (d *Queue) jobDone() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.pending--
+	if d.pending == 0 {
+		close(d.idle)
 	}
 }

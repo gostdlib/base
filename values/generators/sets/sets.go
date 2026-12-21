@@ -76,6 +76,7 @@ import (
 	"text/template"
 	"unicode"
 
+	"github.com/gostdlib/base/values/generators/internal/genfile"
 	"golang.org/x/tools/go/packages"
 )
 
@@ -138,7 +139,7 @@ func main() {
 	if out == "" {
 		out = strings.ToLower(cfg.types[0]) + "_set.go"
 	}
-	if err := os.WriteFile(filepath.Join(dir, out), src, 0o644); err != nil {
+	if err := genfile.Write(filepath.Join(dir, out), src); err != nil {
 		log.Fatalf("writing output: %s", err)
 	}
 }

@@ -17,7 +17,10 @@ This code is taken and expand from github.com/gostdlib/internal/trace .
 
 This package defaults to using the OTEL stdout exporter. If the environment variable "TracingEndpoint" is set,
 this will be used to send traces to an OTEL collector. Tracing collectors seem to be setup as insecure by default,
-so this uses insecure connections.
+so this uses insecure connections unless the environment variable "TracingTLS" is set to true, in which case TLS
+with the system root CAs is used. The endpoint is used in every environment when set. If the collector cannot be
+reached at startup, an error is logged and startup continues: the connection keeps retrying, and spans are dropped
+until the collector is reachable.
 
 If TracingEndpoint is not set and if it is not a production environment, the stdout exporter will be used to
 send to stderr. Tracing can be disabled entirely with init.WithDisableTrace().
@@ -35,9 +38,11 @@ package trace
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,6 +61,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -174,12 +180,12 @@ func (i *initer) Init() error {
 func (i *initer) newProvider() (*sdkTrace.TracerProvider, error) {
 	ctx := context.Background()
 
-	if i.env.Prod() {
-		if i.endpoint == "" {
-			log.Default().Error("prod environment detected, but no TracingEndpoint set, tracing disabled")
-			return nil, nil
-		}
+	if i.endpoint != "" {
 		return i.prodProvider(ctx, i.endpoint, i.sampleRate)
+	}
+	if i.env.Prod() {
+		log.Default().Error("prod environment detected, but no TracingEndpoint set, tracing disabled")
+		return nil, nil
 	}
 
 	tp, err := i.localProvider(ctx, os.Stderr)
@@ -203,27 +209,36 @@ func prodProvider(ctx context.Context, endpoint string, sampleRate float64) (*sd
 		return nil, fmt.Errorf("failed to create opentelemetry resource: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, connTimeout)
-	defer cancel()
-	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	creds := insecure.NewCredentials()
+	if useTLS, _ := strconv.ParseBool(os.Getenv(envvar.TracingTLS)); useTLS {
+		creds = credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
+	}
+	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gRPC connection to OTEL collector: %w", err)
 	}
 
-	// Wait for the connection to be ready. WaitForStateChange blocks until
-	// the state changes from the given state or the context (with 5s timeout) is cancelled.
+	// Wait up to connTimeout for the connection to be ready. Not reaching the collector is not fatal: the gRPC
+	// client keeps reconnecting with backoff and spans start flowing once the collector is reachable, so we only log.
+	waitCtx, cancel := context.WithTimeout(ctx, connTimeout)
+	defer cancel()
 	conn.Connect()
 	for {
 		state := conn.GetState()
 		if state == connectivity.Ready {
 			break
 		}
-		if !conn.WaitForStateChange(ctx, state) {
+		if !conn.WaitForStateChange(waitCtx, state) {
 			break
 		}
 	}
-	if conn.GetState() != connectivity.Ready {
-		return nil, fmt.Errorf("could not connect to the otel grpc endpoint(%s)", endpoint)
+	if state := conn.GetState(); state != connectivity.Ready {
+		log.Default().Error(
+			"could not connect to the OTEL collector, traces will be dropped until it is reachable",
+			"endpoint", endpoint,
+			"waited", connTimeout,
+			"state", state.String(),
+		)
 	}
 
 	// Set up a trace exporter
@@ -273,13 +288,20 @@ func localProvider(ctx context.Context, w io.Writer) (*sdkTrace.TracerProvider, 
 func resources(ctx context.Context) (*resource.Resource, error) {
 	// set global information with resource
 	// https://opentelemetry.io/docs/languages/go/resources/
+	// resource.WithProcess() is not used because it exports the full command line (process.command_args),
+	// which can contain secrets passed as flags, and the process owner.
 	return resource.New(
 		ctx,
 		resource.WithTelemetrySDK(),
 		resource.WithOS(),
 		resource.WithContainer(),
 		resource.WithHost(),
-		resource.WithProcess(),
+		resource.WithProcessPID(),
+		resource.WithProcessExecutableName(),
+		resource.WithProcessExecutablePath(),
+		resource.WithProcessRuntimeName(),
+		resource.WithProcessRuntimeVersion(),
+		resource.WithProcessRuntimeDescription(),
 	)
 }
 

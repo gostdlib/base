@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gostdlib/base/internal/meterstate"
 	"github.com/gostdlib/base/telemetry/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -38,18 +39,24 @@ type provider struct {
 	p metric.MeterProvider
 }
 
-// Default returns the default meter provider. If the default provider is currently nil,
-// this will return a noop provider. That should only happen if you call Default() before
-// calling init.Service(). If you want to disable metrics, you can use SetDefault()
-// with a noop.NewMeterProvider().
+// Default returns the default meter provider: the one passed to Set(), or, if nothing has been Set (or after
+// Set(nil)), the OpenTelemetry global provider from otel.GetMeterProvider(). If you want to disable metrics, call
+// Set() with a noop.NewMeterProvider() ("go.opentelemetry.io/otel/metric/noop").
+//
+// Before any provider is installed (usually by init.Service()), the OTel global is a placeholder. Meters,
+// instruments and callbacks created from it, such as those of package-level pools built at var-init, attach to the
+// FIRST provider installed as the OTel global and report through it from then on. Measurements made before that
+// installation are dropped, not replayed. Installing a different provider later does not retarget them; they stay
+// with the first one. Close() does not reset the OTel global.
 func Default() metric.MeterProvider {
 	if p := loadDefault(); p != nil {
 		return p
 	}
-	return noop.NewMeterProvider()
+	return otel.GetMeterProvider()
 }
 
-// loadDefault returns the stored provider without the noop fallback, which is nil until Set() first runs.
+// loadDefault returns the provider stored by Set(), which is nil until Set() first runs with a provider and after
+// Set(nil).
 func loadDefault() metric.MeterProvider {
 	b := defaultProvider.Load()
 	if b == nil {
@@ -58,12 +65,38 @@ func loadDefault() metric.MeterProvider {
 	return b.p
 }
 
-// Set sets the default meter provider. This is only used if trying to use a custom meter provider
-// before calling init.Service(). You can use noop.NewMeterProvider() to disable metrics.
-// "go.opentelemetry.io/otel/metric/noop".
+// Set sets the default meter provider and installs it as the OpenTelemetry global with otel.SetMeterProvider(). This
+// is only used if trying to use a custom meter provider before calling init.Service(). You can use
+// noop.NewMeterProvider() ("go.opentelemetry.io/otel/metric/noop") to disable metrics.
+//
+// Instruments created from Default() before the first Set() attach to the first provider Set (see Default()); a
+// later Set() does not retarget them.
+//
+// Set(nil) clears the default and installs a noop provider as the OTel global (nil is never passed to OTel), so
+// Default() afterwards returns a noop provider. Passing the OTel global placeholder (what Default() returns before
+// anything is installed, e.g. a value saved to restore later) clears the default and puts the placeholder back as the
+// OTel global, which keeps forwarding to the first installed provider if there was one.
 func Set(p metric.MeterProvider) {
-	defaultProvider.Store(&provider{p: p})
+	switch {
+	case p == nil:
+		defaultProvider.Store(nil)
+		install(noop.NewMeterProvider())
+	case meterstate.Placeholder(p):
+		defaultProvider.Store(nil)
+		// Setting the placeholder while it is still the global is a no-op that OTel logs as an error.
+		if !meterstate.Placeholder(otel.GetMeterProvider()) {
+			install(p)
+		}
+	default:
+		defaultProvider.Store(&provider{p: p})
+		install(p)
+	}
+}
+
+// install makes p the OTel global meter provider and records that a provider has been installed. p must not be nil.
+func install(p metric.MeterProvider) {
 	otel.SetMeterProvider(p)
+	meterstate.MarkInstalled()
 }
 
 // MeterName returns the import path of the package containing the function calling MeterName().
@@ -129,9 +162,10 @@ func Init(meta *resource.Resource, port uint16) error {
 
 var app atomic.Pointer[fiber.App]
 
-// Close closes the metric provider and the http server.
+// Close closes the metric provider passed to Set() (if it is an SDK provider) and the http server. It does not shut
+// down a provider that was only installed directly with otel.SetMeterProvider(), and it does not reset the OTel global.
 func Close() {
-	p := Default()
+	p := loadDefault()
 
 	wg := sync.WaitGroup{}
 
@@ -183,8 +217,10 @@ var listenConfig = fiber.ListenConfig{DisableStartupMessage: true}
 // newApp returns a Fiber app that serves the metrics in g on GET /metrics.
 func newApp(g prometheus.Gatherer) *fiber.App {
 	config := fiber.Config{
-		Concurrency:  10,
-		IdleTimeout:  5 * time.Minute,
+		// Concurrency limits open connections (not requests) in fasthttp. A small value lets a few idle
+		// connections lock out scrapers with 503s. In-flight scrapes are limited by MaxRequestsInFlight below.
+		Concurrency:  1024,
+		IdleTimeout:  90 * time.Second,
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 20 * time.Second,
 	}

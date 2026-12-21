@@ -9,7 +9,7 @@ import (
 	"io"
 )
 
-// ImGenericOneType[T any] is an immutable version of GenericOneType[T any].
+// ImGenericOneType[T] is an immutable version of GenericOneType[T].
 // Record comment.
 type ImGenericOneType[T any] struct {
 	id            uint64 // ID comment.

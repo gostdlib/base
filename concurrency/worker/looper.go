@@ -47,8 +47,8 @@ func Seq[K comparable, V any](ctx context.Context, pool *Pool, seq iter.Seq2[K, 
 
 	var cancel context.CancelFunc
 	if opts.cancelOnErr {
+		// Seq does not wait for its functions, so cancel is called once they finish rather than on return.
 		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
 	}
 
 	wg := synclib.WaitGroup{}
@@ -71,13 +71,16 @@ func Seq[K comparable, V any](ctx context.Context, pool *Pool, seq iter.Seq2[K, 
 		}
 	}
 	if cancel != nil {
-		pool.Submit(
+		submitted := pool.Submit(
 			ctx,
 			func() {
 				wg.Wait()
 				cancel()
 			},
 		)
+		if !submitted {
+			cancel() // ctx is already canceled; release its resources.
+		}
 	}
 }
 

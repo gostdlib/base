@@ -271,11 +271,15 @@ func (s *seenStages) callTrace() string {
 	return out.String()
 }
 
-// Reset resets the seenStages object to be reused. Implements concurrency/sync.Resetter.
-func (s *seenStages) Reset() *seenStages {
-	n := (*s)[:0]
-	s = &n
-	return s
+// seenStagesPool.Put() silently skips the reset of a type that does not implement sync.Resetter, so a Reset() with the
+// wrong signature must fail to compile.
+var _ sync.Resetter = (*seenStages)(nil)
+
+// Reset resets the seenStages object to be reused. Implements concurrency/sync.Resetter, so
+// seenStagesPool.Put() calls it before the value goes back into the pool.
+func (s *seenStages) Reset() {
+	clear(*s)
+	*s = (*s)[:0]
 }
 
 // Defer is a function that is called when the state machine stops. This function can change the data
@@ -308,9 +312,8 @@ type Request[T any] struct {
 	// useful for cleaning up resources or modifying the data before it is returned.
 	Defers []DeferFn[T]
 
-	// seenStages tracks what stages have been called in this Request. This is used to
-	// detect cyclic errors. If nil, cyclic errors are not checked.
-	seenStages *seenStages
+	// checkCycles requests cycle detection for the next Run.
+	checkCycles bool
 	// logStages indicates if each stage should be logged as it is executed. If true, each stage will be logged.
 	logStages bool
 	// reqID is a unique identifier for this Request. This is used for logging purposes.
@@ -442,7 +445,7 @@ func WithRequestOptions[T any](ros ...RequestOption[T]) Option {
 // CyclicCheck is a RequestOption that causes the state machine to error if a state is called more than once.
 // This effectively turns the state machine into a directed acyclic graph.
 func CyclicCheck[T any](req Request[T]) (Request[T], error) {
-	req.seenStages = seenStagesPool.Get(req.Ctx)
+	req.checkCycles = true
 	return req, nil
 }
 
@@ -474,12 +477,6 @@ func Run[T any](name string, req Request[T], options ...Option) (Request[T], err
 		slog.String("statemachine", name),
 		slog.String("reqID", req.reqID),
 	)
-
-	defer func() {
-		if req.seenStages != nil {
-			seenStagesPool.Put(req.Ctx, req.seenStages)
-		}
-	}()
 
 	if strings.TrimSpace(name) == "" {
 		req.Next = nil
@@ -519,6 +516,12 @@ func Run[T any](name string, req Request[T], options ...Option) (Request[T], err
 			return req, err
 		}
 	}
+	var seen *seenStages
+	if req.checkCycles {
+		req.checkCycles = false
+		seen = seenStagesPool.Get(req.Ctx)
+		defer seenStagesPool.Put(req.Ctx, seen)
+	}
 
 	req.preWrap = make([]Wrap[T], 0, len(opts.preState))
 	req.postWrap = make([]Wrap[T], 0, len(opts.postState))
@@ -538,10 +541,10 @@ func Run[T any](name string, req Request[T], options ...Option) (Request[T], err
 	for req.Next != nil {
 		stateName := MethodName(req.Next)
 		ctx := context.AddAttrs(req.Ctx, slog.String("state", stateName))
-		if req.seenStages != nil {
-			if req.seenStages.seen(stateName) {
+		if seen != nil {
+			if seen.seen(stateName) {
 				req.Next = nil
-				return req, newCyclicError(name, stateName, req.seenStages)
+				return req, newCyclicError(name, stateName, seen)
 			}
 		}
 		if req.logStages {

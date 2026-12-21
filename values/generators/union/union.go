@@ -57,6 +57,8 @@ import (
 	"strings"
 	"text/template"
 	"unicode"
+
+	"github.com/gostdlib/base/values/generators/internal/genfile"
 )
 
 var (
@@ -105,7 +107,7 @@ func main() {
 	if out == "" {
 		out = strings.ToLower(cfg.name) + "_union.go"
 	}
-	if err := os.WriteFile(out, src, 0o644); err != nil {
+	if err := genfile.Write(out, src); err != nil {
 		log.Fatalf("writing output: %s", err)
 	}
 }

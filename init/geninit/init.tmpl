@@ -4,7 +4,6 @@ import (
 	"log/slog"
 
 	goinit "github.com/gostdlib/base/init"
-	"github.com/gostdlib/base/concurrency/worker"
 	"go.opentelemetry.io/otel/metric"
 	sdkTrace "go.opentelemetry.io/otel/sdk/trace"
 )
@@ -117,14 +116,6 @@ func WithTraceSampleRate(r float64) Option {
 // port 2223.
 func WithMetricsPort(p uint16) Option {
     return goinit.WithMetricsPort(p)
-}
-
-// WithPool sets the worker pool to use for the service. If not provided, then this defaults to
-// a worker.Pool with runtime.NumCPUs() workers (this number is based on the Uber gomaxprocs package).
-// The pool grows and shrinks with use. See package worker documentation for more.  If you provide a pool,
-// this will set the default pool to this pool unless you set noDefault to true.
-func WithPool(p *worker.Pool, noDefault bool) Option {
-    return goinit.WithPool(p, noDefault)
 }
 
 // {{.Initer}} is the service initialization function for initing services.

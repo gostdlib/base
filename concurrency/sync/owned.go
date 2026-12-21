@@ -125,9 +125,11 @@ type OwnedPool[T any] struct {
 //
 // If you are providing a type that implementing Resetter, use the ./reset package to validate your reset in tests.
 func NewOwnedPool[T any](ctx context.Context, name string, n func() T, options ...Option) *OwnedPool[T] {
-	// NewPool() names the meter after its caller, which is us. Move it up one level to our caller.
+	// NewPool() names the meter after its caller, which is us. Move it up one level to our caller. options is the
+	// caller's slice when they passed one with "...", so it is clipped first: the append then always copies instead of
+	// writing into spare capacity that another of the caller's slices may be using.
 	options = append(
-		options,
+		options[:len(options):len(options)],
 		func(o opts) (opts, error) {
 			o.prefixLevel++
 			return o, nil

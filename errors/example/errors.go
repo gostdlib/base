@@ -146,8 +146,9 @@ func WithNoSecretDetection() Option {
 
 var secretRE = regexp.MustCompile(`(?i)(token|pass|jwt|hash|secret|bearer|cred|secure|signing|cert|code|key)`)
 
-// E creates a new Error with the given category, type, message, and arguments. It will
-// automatically redact any secrets from the error message unless WithNoSecretDetection is passed.
+// E creates a new Error with the given category, type, message, and arguments. If the error message looks
+// like it contains a secret, the message is replaced in client responses, logs and traces unless
+// WithNoSecretDetection is passed. This is a best effort heuristic; do not put secrets in errors.
 func E(ctx context.Context, c Category, t Type, msg error, options ...Option) Error {
 	opts := newOptions{}
 
@@ -155,13 +156,8 @@ func E(ctx context.Context, c Category, t Type, msg error, options ...Option) Er
 		opts = o(opts)
 	}
 
-	if opts.disableSecretDetection {
-		return errors.E(ctx, c, t, msg)
-	}
-	if secretRE.MatchString(msg.Error()) {
-		e := errors.E(ctx, c, t, msg)
-		e.MsgOverride = "[redacted for security]"
-		return e
+	if !opts.disableSecretDetection && msg != nil && secretRE.MatchString(msg.Error()) {
+		return errors.E(ctx, c, t, msg, errors.WithMsgOverride("[redacted for security]"))
 	}
 	return errors.E(ctx, c, t, msg)
 }

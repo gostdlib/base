@@ -9,12 +9,15 @@
 package weak
 
 import (
+	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
 	"sync/atomic"
 	"time"
 	"weak"
 
+	"github.com/gostdlib/base/concurrency/background"
 	"github.com/gostdlib/base/concurrency/sync"
 	"github.com/gostdlib/base/context"
 	"github.com/gostdlib/base/exp/caches/weak/internal/hashmap"
@@ -34,12 +37,16 @@ type ttlEntry[K comparable, V any] struct {
 	// with identical deadlines from colliding (the tree replaces on comparator-equality).
 	seq uint64
 
+	// value is the strong reference the ttlMap holds until hold. It is dropped when the entry migrates into the
+	// expireAfter tree, which only schedules the maxTTL eviction: pinning it there would hold every value until maxTTL
+	// instead of ttl.
 	value *V
+	// retrying is set on a tree entry whose forced eviction already failed once, so later failures log at Debug.
+	retrying bool
 }
 
 // expireKey identifies a node in the expireAfter tree by the two fields ttlEntry.less compares: the forced-eviction
-// deadline and the tie-breaking sequence number. It carries no strong value, so the expireIndex that stores it never
-// pins a value the way a tree node does.
+// deadline and the tie-breaking sequence number.
 type expireKey struct {
 	expireAfter time.Time
 	seq         uint64
@@ -65,6 +72,41 @@ type flightResult[V any] struct {
 	ok    bool
 }
 
+// ErrInvalidKey is returned by Set, Get and Del for a key that could never be found again once stored: a key that does
+// not equal itself (a NaN float or complex, or an array, struct or interface holding one) or an interface key whose
+// dynamic type is not comparable (which would otherwise panic while the cache holds its locks).
+var ErrInvalidKey = errors.New("weak cache: invalid key: key does not equal itself or is not comparable")
+
+// keyMayBeInvalid reports whether values of type t can fail validKey, so caches whose key type cannot (strings,
+// integers, pointers, ...) skip the per-call check entirely.
+func keyMayBeInvalid(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128, reflect.Interface:
+		return true
+	case reflect.Array:
+		return keyMayBeInvalid(t.Elem())
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if keyMayBeInvalid(t.Field(i).Type) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// validKey reports whether k equals itself. A NaN (anywhere inside k) never does, so it can be stored but never found,
+// deleted or matched by the TTL bookkeeping, growing the cache without bound. Comparing an interface holding an
+// uncomparable dynamic type panics, which is recovered and reported as invalid.
+func validKey[K comparable](k K) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	return k == k
+}
+
 // Cache is a weak pointer cache.
 type Cache[K comparable, V any] struct {
 	m          *shardmap.Map[K, V]
@@ -73,6 +115,8 @@ type Cache[K comparable, V any] struct {
 	interval   time.Duration
 	useFlights bool
 	getFlight  sync.Flight[K, flightResult[V]]
+	// checkKeys is set when K can hold a key that fails validKey, so Set, Get and Del must reject such keys.
+	checkKeys bool
 
 	// ttlLock guards ttlMap and expireAfter. Lock-ordering invariant: ttlLock is always acquired before any shard
 	// mutex (held internally by m). Any path that holds both must take ttlLock first and hold it across the pair
@@ -82,11 +126,15 @@ type Cache[K comparable, V any] struct {
 	ttlMap      hashmap.Map[K, ttlEntry[K, V]]
 	expireAfter *btree.BTreeG[ttlEntry[K, V]]
 	// expireIndex maps a key to the exact expireAfter-tree node key (the deadline and seq that ttlEntry.less compares)
-	// for the entry that migrated out of the ttlMap into the tree. Del consults it to prune that node directly instead
-	// of leaving its strong value pinned until the far-off maxTTL tick. It stores only the tree-key fields, never the
-	// strong value, so it never pins a value. Written when ttlExpire migrates an entry into the tree, read and cleared
-	// by Del, and cleared by the tick when it removes the node it points at. Guarded by ttlLock like ttlMap/expireAfter.
+	// for the entry that migrated out of the ttlMap into the tree. Del and re-stores consult it to prune that node
+	// directly instead of leaving a stale schedule until the far-off maxTTL tick. Written when ttlExpire migrates an
+	// entry into the tree, read and cleared by Del, and cleared by the tick when it removes the node it points at.
+	// Guarded by ttlLock like ttlMap/expireAfter.
 	expireIndex map[K]expireKey
+	// ttlStopped is set, under ttlLock, once the cleanup task exits: the context passed to New is done, or the task was
+	// stopped through its background.Tasks, possibly before ttlExpire ever ran. From then on nothing would release a
+	// hold, so recordHold stops adding them rather than turning the cache into an unbounded strong one.
+	ttlStopped bool
 	// seq assigns each ttlEntry a unique, monotonically increasing sequence number so entries with identical
 	// expireAfter deadlines get a stable total order in the expireAfter tree.
 	seq atomic.Uint64
@@ -128,13 +176,20 @@ type opts struct {
 // Option is an option for New().
 type Option func(o opts) (opts, error)
 
-// WithTTL sets the time-to-live for entries in the cache and the cleanup interval.
-// Entries older than ttl will be removed during cleanup.
-// The ttl must be at least 1 second and is the minimum duration an entry will be kept in the cache.
-// The maxTTL parameter is optional and can be set to 0 to disable it. If set, ttl cannot be greater than maxTTL.
-// This causes entries to be removed after maxTTL even if they are still being referenced. The maxTTL cleanup happens
-// during the same cleanup process as the regular ttl, so it may stick around for up to interval longer than maxTTL.
-// The interval parameter sets how often the cleanup runs, which must be at least 1 second.
+// WithTTL makes the cache hold values strongly for ttl and, optionally, evict them after maxTTL. Both are measured from
+// the last Set or fill of the key (Get does not extend them) and are enforced by a cleanup that runs every interval, so
+// the strong hold can last, and the forced eviction can run, up to interval late.
+//
+// ttl, at least 1 second, is how long the cache keeps a strong reference to a stored value, so the GC cannot reclaim
+// it during that time. After ttl the cache references the value only weakly: it stays cached while something else
+// references it and is reclaimed by the GC once nothing does.
+//
+// maxTTL is optional; 0 disables it, and otherwise it cannot be less than ttl. It forcibly evicts the entry, running
+// the Deleter, once maxTTL has passed, even if the value is still referenced elsewhere. maxTTL does not extend the
+// strong hold: an unreferenced value is reclaimed after ttl, not maxTTL, and an entry reclaimed before maxTTL is not
+// force-evicted.
+//
+// interval, at least 1 second, is how often the cleanup runs.
 func WithTTL(ttl, maxTTL, interval time.Duration) Option {
 	return func(o opts) (opts, error) {
 		if interval < 1*time.Second {
@@ -161,6 +216,9 @@ func WithTTL(ttl, maxTTL, interval time.Duration) Option {
 // Get() calls for the same key from causing multiple loads of the same value. Use this to
 // prevent thundering herd problems when loading values from the cache. If not using WithFiller() to
 // retrieve missing values, this option will likely slow operations down instead of speeding them up.
+// A shared fill runs with the context values of the Get that started it but not its cancellation or deadline, so one
+// caller giving up does not fail every other caller waiting on the same key. Bound slow fills inside the Filler (for
+// example with context.WithTimeout).
 func WithSingleFlight() Option {
 	return func(o opts) (opts, error) {
 		o.useFlights = true
@@ -170,7 +228,9 @@ func WithSingleFlight() Option {
 
 // Filler is a function that will be run if the cache needs to fill a missing value. If this function
 // returns a value, it will be set in the cache and returned to the caller. If it returns an error, the Get call will fail with
-// that error.
+// that error. A value loaded while a Set or Del runs is not cached (the Get that loaded it may still return it), so a
+// fill that read a record before Del removed it cannot bring the record back. Without a Deleter, remove the durable
+// record before calling Del. A write to another key can also leave a fill uncached, which only costs a later fill.
 type Filler[K comparable, V any] = shardmap.Filler[K, V]
 
 // WithFiller sets a custom filler function for the cache. This is used to load missing values into the cache on Get calls.
@@ -204,10 +264,10 @@ type Deleter[K comparable] = shardmap.Deleter[K]
 // can be reclaimed at any time while its durable copy remains. If the deleter returns an error, the in-memory delete
 // is aborted (mirroring how a Setter error aborts a store): Del returns the error, and a forced maxTTL eviction logs
 // it and keeps the entry, retrying the eviction on every cleanup interval until the deleter succeeds (or the GC
-// reclaims the value or a Set replaces it). On the first failure it logs at Error and drops the strong value it was
-// holding for that entry while keeping the eviction scheduled; later failing retries for the same entry log at Debug.
-// Dropping the value makes the GC-reclaim exit real: a permanently failing deleter no longer pins the value forever,
-// so once nothing else references it the GC reclaims it and the schedule then clears on the next tick. The deleter
+// reclaims the value or a Set replaces it). The first failure for an entry logs at Error and later failing retries
+// for the same entry log at Debug. The cache holds no strong reference to a value past its ttl, so once nothing else
+// references it the GC reclaims it and the schedule then clears on the next tick. That also means an entry the GC
+// reclaims before maxTTL is never force-evicted, so the deleter does not run for it. The deleter
 // runs under the shard write lock, and on caches with a TTL it also runs under the TTL lock, the same tradeoff the
 // Setter makes.
 func WithDeleter[K comparable](d Deleter[K]) Option {
@@ -246,6 +306,9 @@ func fillMetricWrap[K comparable, V any](metrics *cacheMetrics.Cache, f Filler[K
 }
 
 // New creates a new Cache with the given options. Name is a unique identifier for the cache, used for metrics.
+// With WithTTL, ctx also bounds the background TTL cleanup: once ctx is done the cache stops holding values strongly
+// and stops maxTTL evictions, so it behaves as a plain weak cache. The same happens when the cleanup task is stopped
+// through its background.Tasks, by Task.Stop or Tasks.Close. Pass a context that lives as long as the cache.
 func New[K comparable, V any](ctx context.Context, name string, options ...Option) (*Cache[K, V], error) {
 	if name == "" {
 		return nil, fmt.Errorf("name cannot be empty")
@@ -273,6 +336,7 @@ func New[K comparable, V any](ctx context.Context, name string, options ...Optio
 	c := &Cache[K, V]{
 		m:          m,
 		useFlights: o.useFlights,
+		checkKeys:  keyMayBeInvalid(reflect.TypeFor[K]()),
 		cleanupCtx: ctx,
 		metrics:    cm,
 	}
@@ -301,13 +365,20 @@ func New[K comparable, V any](ctx context.Context, name string, options ...Optio
 	if o.ttl > 0 {
 		c.ttl = o.ttl
 		c.interval = o.interval
-		// ttlExpire is a long-lived ticker loop outside any request/response cycle, so it runs on the background
-		// task manager. Once (not Run) is the right call: the loop only ends when ctx is canceled and must not be
-		// restarted after that.
-		err := context.Tasks(ctx).Once(ctx, "weak cache "+name+" ttlExpire", func(ctx context.Context) error {
-			c.ttlExpire(ctx)
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("weak cache %q: starting ttlExpire task: %w", name, context.Cause(ctx))
+		}
+		// Daemons detach from registration cancellation, but cache cleanup must still stop with its constructor context.
+		// The teardown runs when the task exits rather than when ttlExpire returns: Stop or Close can end the task
+		// before its handler is ever invoked, and the holds recorded until then must not be kept forever.
+		_, err := context.Tasks(ctx).Daemon(ctx, "weak cache "+name+" ttlExpire", func(taskCtx context.Context) error {
+			runCtx, cancel := context.WithCancel(taskCtx)
+			stop := context.AfterFunc(ctx, cancel)
+			defer stop()
+			defer cancel()
+			c.ttlExpire(runCtx)
 			return nil
-		})
+		}, background.WithInstance(fmt.Sprintf("%p", c)), background.WithOnExit(c.stopTTL))
 		if err != nil {
 			return nil, fmt.Errorf("weak cache %q: starting ttlExpire task: %w", name, err)
 		}
@@ -320,100 +391,130 @@ func New[K comparable, V any](ctx context.Context, name string, options ...Optio
 // This map is holding values with a regular pointer to prevent the weak reference from
 // being collected before the ttl expires. Once the TTL expires, the entry is deleted from the ttlMap,
 // which allows the weak reference in the main map to be collected by the GC if not used.
+// It returns when ctx is done; the task's exit then runs stopTTL.
 func (m *Cache[K, V]) ttlExpire(ctx context.Context) {
 	ticker := time.NewTicker(m.interval)
 	defer ticker.Stop()
 	deletions := []K{}
-	// failed collects entries whose forced eviction failed this tick. Their strong value is dropped and they are
-	// re-Set into the tree after the walk (mutating the tree during DeleteAscend is unsafe), keeping the schedule.
+	// failed collects entries whose forced eviction failed this tick. They are marked retrying and re-Set into the
+	// tree after the walk (mutating the tree during DeleteAscend is unsafe), keeping the schedule.
 	failed := []ttlEntry[K, V]{}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			now := time.Now()
 			var evicted int64
-			m.ttlLock.Lock()
-			for k, v := range m.ttlMap.All() {
-				if v.hold.Before(now) {
-					deletions = append(deletions, k)
-					if !v.expireAfter.IsZero() {
-						// Drop any older node this key already left in the tree before overwriting its index entry, so the
-						// index-write below cannot orphan it (its strong value would then linger until its own deadline and
-						// Del could no longer find it). recordStore prunes on re-Set, so the index is normally empty here;
-						// this is the belt-and-suspenders guard for the same install invariant at the migration site. Any
-						// stale entry carries an older seq than v (each install gets a fresh seq), so pruneExpired only ever
-						// removes a genuine orphan, never the node just Set below.
-						m.pruneExpired(k)
-						m.expireAfter.Set(v)
-						// Index the migrated node so Del can prune it directly instead of waiting for the maxTTL tick.
-						m.expireIndex[k] = expireKey{expireAfter: v.expireAfter, seq: v.seq}
-					}
-				}
-			}
-			for _, k := range deletions {
-				m.ttlMap.Delete(k)
-			}
-
-			if m.expireAfter != nil {
-				// Start from the zero time so every entry up to now is visited. The tree is ordered by expireAfter,
-				// so iteration stops once we reach an entry whose expireAfter is not yet before now.
-				m.expireAfter.DeleteAscend(
-					ttlEntry[K, V]{},
-					func(item ttlEntry[K, V]) btree.Action {
-						if !item.expireAfter.Before(now) {
-							return btree.Stop
-						}
-						removed, err := m.delWithTTL(ctx, item.key, item.expireAfter)
-						if err != nil {
-							// The deleter failed. Keep the schedule so the next tick retries, but drop the strong value
-							// (via the re-Set below) so a permanently failing deleter no longer pins the value forever;
-							// the GC can then reclaim it, making the WithDeleter doc's GC-reclaim exit reachable. Log
-							// loudly on the first failure (value still held) and quietly afterwards to bound the
-							// per-tick spam a poison key would otherwise produce.
-							if item.value != nil {
-								context.Log(ctx).Error("weak cache: deleter failed during maxTTL forced eviction, retrying next tick", "error", err)
-							} else {
-								context.Log(ctx).Debug("weak cache: deleter still failing during maxTTL forced eviction, retrying next tick", "error", err)
-							}
-							failed = append(failed, item)
-							return btree.Keep
-						}
-						if removed {
-							evicted++
-						}
-						// The node is leaving the tree; clear its index entry, but only if the index still points at
-						// this exact node (a later re-Set + migration may have repointed the key to a newer node).
-						if ek, ok := m.expireIndex[item.key]; ok && ek.seq == item.seq {
-							delete(m.expireIndex, item.key)
-						}
-						return btree.Delete
-					},
-				)
-				// Re-Set each failed entry with its strong value dropped. The re-Set replaces the same node (its
-				// less() key, expireAfter+seq, is unchanged), so the schedule and the index entry both survive while
-				// the value is released. delWithTTL reads only key+expireAfter, so the nil value does not affect retry.
-				for i := range failed {
-					failed[i].value = nil
-					m.expireAfter.Set(failed[i])
-				}
-			}
-			m.ttlLock.Unlock()
+			evicted, deletions, failed = m.expireLocked(ctx, time.Now(), deletions[:0], failed[:0])
 			// Emit one batched cache_items decrement after releasing ttlLock rather than one per eviction under it.
 			if evicted > 0 {
 				m.metrics.CacheItems.Add(ctx, -evicted)
 			}
-			deletions = deletions[:0]
-			failed = failed[:0]
 		}
+	}
+}
+
+// expireLocked runs one cleanup tick at now under ttlLock: it releases the holds that expired, moving entries with a
+// maxTTL into the expireAfter tree, then force-evicts the tree entries past their deadline. It returns how many
+// buckets it evicted and the deletions and failed scratch buffers for reuse. The unlock is deferred because the
+// Deleter and the WithDeDupe comparator run under it (see lockedSet).
+func (m *Cache[K, V]) expireLocked(
+	ctx context.Context, now time.Time, deletions []K, failed []ttlEntry[K, V],
+) (int64, []K, []ttlEntry[K, V]) {
+	var evicted int64
+	m.ttlLock.Lock()
+	defer m.ttlLock.Unlock()
+	for k, v := range m.ttlMap.All() {
+		if v.hold.Before(now) {
+			deletions = append(deletions, k)
+			if !v.expireAfter.IsZero() {
+				// Drop any older node this key already left in the tree before overwriting its index entry, so the
+				// index-write below cannot orphan it (it would then linger until its own deadline and Del could no
+				// longer find it). recordStore prunes on re-Set, so the index is normally empty here;
+				// this is the belt-and-suspenders guard for the same install invariant at the migration site. Any
+				// stale entry carries an older seq than v (each install gets a fresh seq), so pruneExpired only ever
+				// removes a genuine orphan, never the node just Set below.
+				m.pruneExpired(k)
+				// The hold has expired, so release the strong reference: the tree only schedules the eviction.
+				v.value = nil
+				m.expireAfter.Set(v)
+				// Index the migrated node so Del can prune it directly instead of waiting for the maxTTL tick.
+				m.expireIndex[k] = expireKey{expireAfter: v.expireAfter, seq: v.seq}
+			}
+		}
+	}
+	for _, k := range deletions {
+		m.ttlMap.Delete(k)
+	}
+
+	if m.expireAfter != nil {
+		// Start from the zero time so every entry up to now is visited. The tree is ordered by expireAfter,
+		// so iteration stops once we reach an entry whose expireAfter is not yet before now.
+		m.expireAfter.DeleteAscend(
+			ttlEntry[K, V]{},
+			func(item ttlEntry[K, V]) btree.Action {
+				if !item.expireAfter.Before(now) {
+					return btree.Stop
+				}
+				removed, err := m.delWithTTL(ctx, item.key, item.expireAfter)
+				if err != nil {
+					// The deleter failed. Keep the schedule so the next tick retries. Log loudly on the first
+					// failure and quietly afterwards to bound the per-tick spam a poison key would otherwise
+					// produce.
+					if !item.retrying {
+						context.Log(ctx).Error("weak cache: deleter failed during maxTTL forced eviction, retrying next tick", "error", err)
+					} else {
+						context.Log(ctx).Debug("weak cache: deleter still failing during maxTTL forced eviction, retrying next tick", "error", err)
+					}
+					failed = append(failed, item)
+					return btree.Keep
+				}
+				if removed {
+					evicted++
+				}
+				// The node is leaving the tree; clear its index entry, but only if the index still points at
+				// this exact node (a later re-Set + migration may have repointed the key to a newer node).
+				if ek, ok := m.expireIndex[item.key]; ok && ek.seq == item.seq {
+					delete(m.expireIndex, item.key)
+				}
+				return btree.Delete
+			},
+		)
+		// Re-Set each failed entry marked retrying. The re-Set replaces the same node (its less() key,
+		// expireAfter+seq, is unchanged), so the schedule and the index entry both survive.
+		for i := range failed {
+			failed[i].retrying = true
+			m.expireAfter.Set(failed[i])
+		}
+	}
+	return evicted, deletions, failed
+}
+
+// stopTTL drops every strong hold and maxTTL schedule and stops new ones from being recorded. The cleanup task runs it
+// when it exits, however it exits, since nothing would ever release a hold again. It is idempotent and takes ttlLock,
+// so it is safe to call at any time.
+func (m *Cache[K, V]) stopTTL() {
+	m.ttlLock.Lock()
+	defer m.ttlLock.Unlock()
+	if m.ttlStopped {
+		return
+	}
+	m.ttlStopped = true
+	m.ttlMap = hashmap.Map[K, ttlEntry[K, V]]{}
+	if m.expireAfter != nil {
+		m.expireAfter.Clear()
+		clear(m.expireIndex)
 	}
 }
 
 // Set assigns a value to a key.
 // Returns the previous value, or false when no value was assigned. If you
-// Set a nil value, it is equivalent to Delete.
+// Set a nil value, it is equivalent to Delete. Returns ErrInvalidKey if k does not equal itself (contains a NaN) or is
+// an interface holding an uncomparable type.
 func (m *Cache[K, V]) Set(ctx context.Context, k K, v *V) (prev *V, replaced bool, err error) {
+	if m.checkKeys && !validKey(k) {
+		return nil, false, ErrInvalidKey
+	}
 	if v == nil {
 		return m.Del(ctx, k)
 	}
@@ -435,45 +536,60 @@ func (m *Cache[K, V]) ttlDeadlines() (hold, maxTTLDeadline time.Time) {
 	return hold, maxTTLDeadline
 }
 
-// recordStore performs the shared post-store TTL bookkeeping for set() and getOrFill(). stored is the value actually
-// held under the key: the caller's value, or, under WithDeDupe, the dedup representative it merged onto. The min-TTL
-// hold and the GC cleanup are both attached to stored so a deduped key pins and reclaims the object its bucket
-// references rather than the discarded duplicate. The caller must hold ttlLock (when m.ttl > 0) across the shard store
-// and this call so a concurrent Del cannot interleave between the shard entry and the ttlMap hold; recordStore writes
-// the ttlMap hold and releases ttlLock, then registers the GC cleanup and emits the dedup and cache_items metrics
-// outside every lock. fresh and deduped come from the shard store: only a physically fresh bucket bumps cache_items
-// (overwriting an existing bucket, even one whose weak pointer had gone nil, keeps the same key), staying symmetric
-// with the Del and maxTTL eviction decrements.
-func (m *Cache[K, V]) recordStore(ctx context.Context, k K, stored *V, hold, maxTTLDeadline time.Time, fresh, deduped, storedUnchanged bool) {
-	if m.ttl > 0 {
-		// If a prior entry for k already migrated into the expireAfter tree (its hold expired and it moved out of the
-		// ttlMap), that stale node still pins its old strong value until the far-off maxTTL tick. This store overwrites
-		// the key, so prune the old node before installing the new hold; otherwise the replaced value stays pinned for
-		// the remainder of the old maxTTL. Mirrors the prune Del does, and covers the nil-valued retry nodes a failing
-		// deleter leaves in the tree so a Set clears their schedule immediately rather than on the next tick.
-		if m.expireAfter != nil {
-			m.pruneExpired(k)
-		}
-		m.ttlMap.Set(k, ttlEntry[K, V]{hold: hold, expireAfter: maxTTLDeadline, key: k, seq: m.seq.Add(1), value: stored}, time.Time{})
-		m.ttlLock.Unlock()
+// recordHold writes the min-TTL hold for a store made by set() or getOrFill(). stored is the value actually held under
+// the key: the caller's value, or, under WithDeDupe, the dedup representative it merged onto, so a deduped key pins the
+// object its bucket references rather than the discarded duplicate. The caller must hold ttlLock (when m.ttl > 0)
+// across the shard store and this call so a concurrent Del cannot interleave between the shard entry and the ttlMap
+// hold.
+func (m *Cache[K, V]) recordHold(k K, stored *V, hold, maxTTLDeadline time.Time) {
+	if m.ttl == 0 || m.ttlStopped {
+		return
 	}
+	// If a prior entry for k already migrated into the expireAfter tree (its hold expired and it moved out of the
+	// ttlMap), that stale node stays scheduled until the far-off maxTTL tick. This store overwrites the key, so prune
+	// the old node before installing the new hold. Mirrors the prune Del does, and covers the retry nodes a failing
+	// deleter leaves in the tree so a Set clears their schedule immediately rather than on the next tick.
+	if m.expireAfter != nil {
+		m.pruneExpired(k)
+	}
+	m.ttlMap.Set(k, ttlEntry[K, V]{hold: hold, expireAfter: maxTTLDeadline, key: k, seq: m.seq.Add(1), value: stored}, time.Time{})
+}
+
+// recordStore performs the post-store bookkeeping for set() and getOrFill() after ttlLock is released: it registers
+// the GC cleanup on res.Stored and emits the dedup and cache_items metrics outside every lock. Only a physically fresh
+// bucket bumps cache_items (overwriting an existing bucket, even one whose weak pointer had gone nil, keeps the same
+// key), staying symmetric with the Del and maxTTL eviction decrements.
+func (m *Cache[K, V]) recordStore(ctx context.Context, k K, res shardmap.SetResult[V]) {
 	// Register the GC cleanup only when this store changed the object the bucket references. A re-Set of the same key
 	// that merges back onto the same live representative (WithDeDupe) leaves the stored object unchanged and already
 	// has a (stored, k) cleanup registered, so registering another would just accumulate duplicate cleanups on a
-	// long-lived representative. The ttlMap hold above is refreshed unconditionally, so the min-TTL still restarts on
+	// long-lived representative. The ttlMap hold is refreshed unconditionally, so the min-TTL still restarts on
 	// every store regardless of this gate.
-	if !storedUnchanged {
-		runtime.AddCleanup[V, K](stored, m.onReclaim, k)
+	if !res.StoredUnchanged {
+		runtime.AddCleanup[V, K](res.Stored, m.onReclaim, k)
 	}
-	if deduped {
+	if res.Deduped {
 		m.metrics.Dedups.Add(ctx, 1)
 	}
-	if fresh {
+	if res.Fresh {
 		m.metrics.CacheItems.Add(ctx, 1)
 	}
 }
 
 func (m *Cache[K, V]) set(ctx context.Context, k K, v *V) (prev *V, replaced bool, err error) {
+	res, err := m.lockedSet(ctx, k, v)
+	m.forgetFlight(ctx, k)
+	if err != nil {
+		return nil, false, err
+	}
+	m.recordStore(ctx, k, res)
+	return res.Prev, res.Replaced, nil
+}
+
+// lockedSet runs set()'s shard store and min-TTL hold under ttlLock. The unlock is deferred, here and in lockedFill,
+// lockedDel and expireLocked, because the Setter, Deleter and WithDeDupe comparator run under it: if one panics and a
+// caller recovers (as net/http does), a leaked ttlLock would block every later Set, Del, fill and cleanup tick forever.
+func (m *Cache[K, V]) lockedSet(ctx context.Context, k K, v *V) (shardmap.SetResult[V], error) {
 	hold, maxTTLDeadline := m.ttlDeadlines()
 
 	// Hold ttlLock across the shard store and the ttlMap hold insert so a concurrent Del cannot slip between the two:
@@ -484,27 +600,32 @@ func (m *Cache[K, V]) set(ctx context.Context, k K, v *V) (prev *V, replaced boo
 	// getOrFill, Del and ttlExpire; the setter now runs under ttlLock (via the shard write lock), an accepted tradeoff.
 	if m.ttl > 0 {
 		m.ttlLock.Lock()
+		defer m.ttlLock.Unlock()
 	}
 	res, err := m.m.Set(ctx, k, v, m.setter, maxTTLDeadline)
 	if err != nil {
-		if m.ttl > 0 {
-			m.ttlLock.Unlock()
-		}
-		return nil, false, err
+		return res, err
 	}
 	// Register cleanup and the min-TTL hold against the value actually stored under the key. With WithDeDupe that is
 	// the dedup representative, not the caller's discarded duplicate, so the cleanup fires on the object the bucket
 	// references and the hold pins it. Without WithDeDupe res.Stored is the caller's v, so nothing changes.
-	m.recordStore(ctx, k, res.Stored, hold, maxTTLDeadline, res.Fresh, res.Deduped, res.StoredUnchanged)
-	return res.Prev, res.Replaced, nil
+	m.recordHold(k, res.Stored, hold, maxTTLDeadline)
+	return res, nil
 }
 
 // Get returns a value for a key.
-// Returns false when no value has been assign for key.
+// Returns false when no value has been assign for key. Returns ErrInvalidKey for a key Set would reject.
 func (m *Cache[K, V]) Get(ctx context.Context, k K) (value *V, ok bool, err error) {
+	// Reject before the singleflight too: a NaN key would leak a flight entry, and an uncomparable one would panic
+	// while the flight's lock is held.
+	if m.checkKeys && !validKey(k) {
+		return nil, false, ErrInvalidKey
+	}
 	if m.useFlights {
+		// The fill's result is shared with every Get waiting on k, so detach it from this caller's cancellation.
+		fillCtx := context.WithoutCancel(ctx)
 		res, doErr, _ := m.getFlight.Do(ctx, k, func() (flightResult[V], error) {
-			v, found, e := m.getOrFill(ctx, k)
+			v, found, e := m.getOrFill(fillCtx, k)
 			return flightResult[V]{value: v, ok: found}, e
 		})
 		value, ok, err = res.value, res.ok, doErr
@@ -532,6 +653,9 @@ func (m *Cache[K, V]) getOrFill(ctx context.Context, k K) (value *V, ok bool, er
 		return nil, false, nil
 	}
 
+	// Load the write generation before the filler reads durable storage so a Set or Del that lands while it runs
+	// stops lockedFill from caching a value that predates it.
+	gen := m.m.Gen(k)
 	v, found, err := m.filler(ctx, k)
 	if err != nil {
 		return nil, false, err
@@ -547,6 +671,29 @@ func (m *Cache[K, V]) getOrFill(ctx context.Context, k K) (value *V, ok bool, er
 		return nil, true, nil
 	}
 
+	res, err := m.lockedFill(ctx, k, v, gen)
+	switch {
+	case err != nil:
+		return nil, false, err
+	case !res.Ok && res.Prev != nil:
+		// A concurrent writer won the store. SetIfNil read their live value under the shard lock, so return it
+		// directly. Re-Getting here instead would risk a spurious miss if the GC collected the value in the gap.
+		return res.Prev, true, nil
+	case !res.Ok:
+		// A Set or Del hit this key's shard while the filler ran, so v may be a since-deleted or replaced record.
+		// This Get started before that write finished, so v is still a valid answer for it, but it must not be cached
+		// where later Gets would be served it.
+		return v, true, nil
+	}
+	// We stored the value, so account for it exactly like set() does, cleaning up the value actually stored under
+	// the key (the dedup representative under WithDeDupe, otherwise the caller's v).
+	m.recordStore(ctx, k, res)
+	return res.Stored, true, nil
+}
+
+// lockedFill stores a filler-loaded v with SetIfNil and, when it stored, writes the min-TTL hold, all under ttlLock
+// (released by defer; see lockedSet). gen is the shard write generation loaded before the filler ran.
+func (m *Cache[K, V]) lockedFill(ctx context.Context, k K, v *V, gen uint64) (shardmap.SetResult[V], error) {
 	hold, maxTTLDeadline := m.ttlDeadlines()
 
 	// Hold ttlLock across the shard store and the ttlMap hold insert so a concurrent Del cannot slip between the two:
@@ -555,58 +702,27 @@ func (m *Cache[K, V]) getOrFill(ctx context.Context, k K) (value *V, ok bool, er
 	// used by set(), Del and ttlExpire.
 	if m.ttl > 0 {
 		m.ttlLock.Lock()
+		defer m.ttlLock.Unlock()
 	}
-	res, err := m.m.SetIfNil(ctx, k, v, maxTTLDeadline)
-	switch {
-	case err != nil:
-		if m.ttl > 0 {
-			m.ttlLock.Unlock()
-		}
-		return nil, false, err
-	case !res.Ok:
-		if m.ttl > 0 {
-			m.ttlLock.Unlock()
-		}
-		// A concurrent writer won the store. SetIfNil read their live value under the shard lock, so return it
-		// directly. Re-Getting here instead would risk a spurious miss if the GC collected the value in the gap.
-		return res.Prev, true, nil
+	res, err := m.m.SetIfNil(ctx, k, v, maxTTLDeadline, gen)
+	if err != nil || !res.Ok {
+		return res, err
 	}
-	// We stored the value, so account for it exactly like set() does, holding and cleaning up the value actually
-	// stored under the key (the dedup representative under WithDeDupe, otherwise the caller's v).
-	m.recordStore(ctx, k, res.Stored, hold, maxTTLDeadline, res.Fresh, res.Deduped, res.StoredUnchanged)
-	return res.Stored, true, nil
+	m.recordHold(k, res.Stored, hold, maxTTLDeadline)
+	return res, nil
 }
 
 // Del deletes a value for a key. If a Deleter is configured it runs before the in-memory delete; a Deleter error is
 // returned and the in-memory delete is aborted, leaving the entry in place.
-// Returns the deleted value, or false when no value was assigned.
+// Returns the deleted value, or false when no value was assigned. Returns ErrInvalidKey for a key Set would reject.
 func (m *Cache[K, V]) Del(ctx context.Context, k K) (prev *V, deleted bool, err error) {
-	// Hold ttlLock across both the shard delete and the ttlMap delete so a concurrent filler store (getOrFill) cannot
-	// interleave its SetIfNil + ttlMap.Set between them and leave a stale strong-ref hold. This keeps the
-	// ttlLock->shard-lock ordering used by set(), getOrFill and ttlExpire. The shard delete runs first so a deleter
-	// error aborts Del before the ttlMap hold is touched, leaving the entry fully intact. The cache_items decrement is
-	// deliberately emitted after ttlLock is released: it plays no part in the ttlMap+shard atomicity the monitor tests
-	// enforce, so it stays out of the lock.
-	if m.ttl > 0 {
-		m.ttlLock.Lock()
+	if m.checkKeys && !validKey(k) {
+		return nil, false, ErrInvalidKey
 	}
-
-	prev, deleted, err = m.m.Delete(ctx, k, m.deleter)
+	prev, deleted, err = m.lockedDel(ctx, k)
+	m.forgetFlight(ctx, k)
 	if err != nil {
-		if m.ttl > 0 {
-			m.ttlLock.Unlock()
-		}
 		return nil, false, err
-	}
-	if m.ttl > 0 {
-		m.ttlMap.Delete(k)
-		// If the entry already migrated into the expireAfter tree, its hold is gone from the ttlMap but the tree node
-		// still holds the strong value until the maxTTL tick. Prune that exact node now so Del releases the value
-		// immediately instead of leaving it pinned. The index points at the currently active node for k.
-		if m.expireAfter != nil {
-			m.pruneExpired(k)
-		}
-		m.ttlLock.Unlock()
 	}
 	// Delete reports removed==true whenever it physically took out a counted bucket, including one whose weak pointer
 	// had already gone nil (prev == nil). Decrement on that so the gauge is not stranded high when the GC-cleanup path
@@ -617,10 +733,47 @@ func (m *Cache[K, V]) Del(ctx context.Context, k K) (prev *V, deleted bool, err 
 	return prev, deleted, nil
 }
 
+// forgetFlight detaches an in-flight singleflight fill for k after a Set or Del, so a Get that starts once the write
+// has returned loads afresh instead of joining a fill that may have read the record before the write.
+func (m *Cache[K, V]) forgetFlight(ctx context.Context, k K) {
+	if m.useFlights {
+		m.getFlight.Forget(ctx, k)
+	}
+}
+
+// lockedDel runs Del's shard delete and TTL cleanup under ttlLock (released by defer; see lockedSet).
+func (m *Cache[K, V]) lockedDel(ctx context.Context, k K) (prev *V, deleted bool, err error) {
+	// Hold ttlLock across both the shard delete and the ttlMap delete so a concurrent filler store (getOrFill) cannot
+	// interleave its SetIfNil + ttlMap.Set between them and leave a stale strong-ref hold. This keeps the
+	// ttlLock->shard-lock ordering used by set(), getOrFill and ttlExpire. The shard delete runs first so a deleter
+	// error aborts Del before the ttlMap hold is touched, leaving the entry fully intact. The cache_items decrement is
+	// deliberately emitted after ttlLock is released: it plays no part in the ttlMap+shard atomicity the monitor tests
+	// enforce, so it stays out of the lock.
+	if m.ttl > 0 {
+		m.ttlLock.Lock()
+		defer m.ttlLock.Unlock()
+	}
+
+	prev, deleted, err = m.m.Delete(ctx, k, m.deleter)
+	if err != nil {
+		return nil, false, err
+	}
+	if m.ttl > 0 {
+		m.ttlMap.Delete(k)
+		// If the entry already migrated into the expireAfter tree, its hold is gone from the ttlMap but the tree node
+		// stays scheduled until the maxTTL tick. Prune that exact node now. The index points at the currently active
+		// node for k.
+		if m.expireAfter != nil {
+			m.pruneExpired(k)
+		}
+	}
+	return prev, deleted, nil
+}
+
 // pruneExpired removes k's migrated node from the expireAfter tree, if one exists, and clears its index entry. An entry
-// lands in the tree once its min-TTL hold expires (see ttlExpire), where its node keeps a strong reference to the value
-// until the far-off maxTTL tick. Both Del and a re-store (recordStore) call this so an overwritten or deleted key stops
-// pinning that value immediately instead of waiting for the tick. The expireIndex points at the currently active node
+// lands in the tree once its min-TTL hold expires (see ttlExpire), where its node stays scheduled until the far-off
+// maxTTL tick. Both Del and a re-store (recordHold) call this so an overwritten or deleted key stops being scheduled
+// immediately instead of waiting for the tick. The expireIndex points at the currently active node
 // for k, so constructing the tree key from the stored expireKey deletes exactly that node. The caller must hold ttlLock
 // and must have confirmed m.expireAfter is non-nil (ttl-only caches have no tree or index).
 func (m *Cache[K, V]) pruneExpired(k K) {
@@ -631,10 +784,9 @@ func (m *Cache[K, V]) pruneExpired(k K) {
 }
 
 // delWithTTL runs a forced maxTTL eviction for k. A non-nil err means the deleter returned an error and the entry must
-// be retried; the caller keeps the entry in its expireAfter tree (dropping its strong value) so the next tick retries
-// rather than stranding it. removed reports whether a counted bucket was physically taken out, letting the caller
-// batch the cache_items decrement. delWithTTL reads only key and the deadline, never the entry's stored value, so the
-// retry path works even after the value has been dropped.
+// be retried; the caller keeps the entry in its expireAfter tree so the next tick retries rather than stranding it.
+// removed reports whether a counted bucket was physically taken out, letting the caller batch the cache_items
+// decrement. delWithTTL reads only key and the deadline; tree entries carry no value.
 func (m *Cache[K, V]) delWithTTL(ctx context.Context, k K, ttl time.Time) (removed bool, err error) {
 	_, deleted, err := m.m.DeleteIfMaxTTL(ctx, k, ttl, m.deleter)
 	if err != nil {

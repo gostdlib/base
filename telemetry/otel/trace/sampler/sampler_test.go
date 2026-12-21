@@ -127,3 +127,20 @@ func TestShouldSample(t *testing.T) {
 		}
 	}
 }
+
+func TestShouldSampleNoFiltersSet(t *testing.T) {
+	t.Parallel()
+
+	f, err := New(sdkTrace.NeverSample())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.ShouldSample(trace.SamplingParameters{ParentContext: context.Background()}); got.Decision != sdkTrace.Drop {
+		t.Errorf("TestShouldSampleNoFiltersSet(New): got %v, want Drop", got.Decision)
+	}
+
+	// SetDefaultFilters() is never called in these tests.
+	if got := DefaultSampler(1).ShouldSample(trace.SamplingParameters{ParentContext: context.Background()}); got.Decision != sdkTrace.RecordAndSample {
+		t.Errorf("TestShouldSampleNoFiltersSet(default): got %v, want RecordAndSample", got.Decision)
+	}
+}

@@ -24,6 +24,12 @@ type Map[K comparable, V any] struct {
 	shards int
 	mus    []sync.RWMutex
 	maps   []*rhh.Map[K, weak.Pointer[V]]
+	// gens holds a write generation per shard, bumped under the shard lock by Set and Delete (after their Setter or
+	// Deleter ran) and by a DeleteIfMaxTTL that ran its Deleter. A filler loads it with Gen before reading durable
+	// storage and passes it to SetIfNil, which refuses to store if it changed: the loaded value may predate that write
+	// (e.g. it was deleted or revoked), and caching it would resurrect it. Being per shard, a write to another key in
+	// the same shard also refuses the store; that only costs an uncached fill.
+	gens []atomic.Uint64
 
 	tree *btree.BTreeG[weak.Pointer[V]]
 	less func(a, b weak.Pointer[V]) bool
@@ -50,7 +56,9 @@ func New[K comparable, V any](less func(a, b weak.Pointer[V]) bool) *Map[K, V] {
 	var tree *btree.BTreeG[weak.Pointer[V]]
 	var refs map[weak.Pointer[V]]int
 	if less != nil {
-		tree = btree.NewBTreeG[weak.Pointer[V]](less)
+		// treeMu serializes every tree access, so the tree's own lock is redundant. It would also be left held by a
+		// panicking less, which runs under it and which that lock does not release by defer.
+		tree = btree.NewBTreeGOptions[weak.Pointer[V]](less, btree.Options{NoLocks: true})
 		refs = make(map[weak.Pointer[V]]int)
 	}
 
@@ -77,13 +85,17 @@ func (m *Map[K, V]) treeAdd(wp weak.Pointer[V]) (rep weak.Pointer[V], dedup bool
 		rep, dedup = m.tree.Set(wp)
 	}
 	m.refs[rep]++
+	if !dedup {
+		m.maybeRebuildTree()
+	}
 	return rep, dedup
 }
 
 // treeRelease drops one reference to the representative rep and removes it from the dedup tree once the last reference
 // is gone. Callers must hold treeMu and pass the exact representative that was stored in the bucket being removed or
 // replaced. Lookup is by rep's pointer identity, so a rep whose referent has been collected (Value() == nil) is still
-// released correctly even though the comparator orders every nil-valued pointer as the least element.
+// released correctly even though the comparator orders every nil-valued pointer as the least element. Its tree node,
+// however, may not be found by comparator (see maybeRebuildTree).
 func (m *Map[K, V]) treeRelease(rep weak.Pointer[V]) {
 	n := m.refs[rep]
 	switch {
@@ -96,8 +108,31 @@ func (m *Map[K, V]) treeRelease(rep weak.Pointer[V]) {
 	case n == 1:
 		delete(m.refs, rep)
 		m.tree.Delete(rep)
+		m.maybeRebuildTree()
 	default:
 		m.refs[rep] = n - 1
+	}
+}
+
+// treeRebuildSlack is how many nodes the dedup tree may hold beyond twice its referenced representatives before
+// maybeRebuildTree rebuilds it, so small trees are not rebuilt constantly.
+const treeRebuildSlack = 64
+
+// maybeRebuildTree rebuilds the dedup tree from the live representatives in refs once it holds far more nodes than
+// refs. The comparator orders nodes by their referents, so once a referent is collected its node compares as nil and
+// no longer sits where the order says: deleting it by comparator misses, and so can lookups and deletes of live nodes
+// whose search path crosses it. Without a rebuild those nodes accumulate without bound under churn. Each rebuild
+// leaves at most len(refs) nodes, so the next one needs the tree to outgrow refs again and the cost is amortized.
+// Callers must hold treeMu.
+func (m *Map[K, V]) maybeRebuildTree() {
+	if m.tree.Len() <= 2*len(m.refs)+treeRebuildSlack {
+		return
+	}
+	m.tree.Clear()
+	for rep := range m.refs {
+		if rep.Value() != nil {
+			m.tree.Set(rep)
+		}
 	}
 }
 
@@ -109,8 +144,8 @@ func (m *Map[K, V]) releaseRep(rep weak.Pointer[V]) {
 		return
 	}
 	m.treeMu.Lock()
+	defer m.treeMu.Unlock()
 	m.treeRelease(rep)
-	m.treeMu.Unlock()
 }
 
 // Clear out all values from map
@@ -178,10 +213,14 @@ func (m *Map[K, V]) Set(ctx context.Context, key K, value *V, setter Setter[K, V
 	m.initDo()
 
 	shard := m.choose(key)
+	// Unlocks are deferred here and on every path that runs caller code (Setter, Deleter, WithDeDupe comparator) under
+	// a lock, so a panic in that code that a caller recovers cannot leave the shard or tree mutex held forever.
 	m.mus[shard].Lock()
+	defer m.mus[shard].Unlock()
+	// Runs before the deferred unlock, after the setter (even a failed one, conservatively).
+	defer m.gens[shard].Add(1)
 	if setter != nil {
 		if err := setter(ctx, key, value); err != nil {
-			m.mus[shard].Unlock()
 			return SetResult[V]{}, err
 		}
 	}
@@ -190,21 +229,18 @@ func (m *Map[K, V]) Set(ctx context.Context, key K, value *V, setter Setter[K, V
 	var dedup bool
 	if m.tree != nil {
 		m.treeMu.Lock()
+		defer m.treeMu.Unlock()
 		wp, dedup = m.treeAdd(wp)
 		if dedup {
 			stored = storedRep(wp, value)
 		}
 	}
 	oldWP, hadBucket := m.maps[shard].Set(key, wp, maxTTL)
-	if m.tree != nil {
-		if hadBucket {
-			// The bucket previously referenced oldWP's representative; drop that reference now that wp replaced it.
-			// When old and new share a representative this is a decrement/increment wash that keeps the entry.
-			m.treeRelease(oldWP)
-		}
-		m.treeMu.Unlock()
+	if m.tree != nil && hadBucket {
+		// The bucket previously referenced oldWP's representative; drop that reference now that wp replaced it.
+		// When old and new share a representative this is a decrement/increment wash that keeps the entry.
+		m.treeRelease(oldWP)
 	}
-	m.mus[shard].Unlock()
 	prev := oldWP.Value()
 	fresh := !hadBucket
 	if fresh {
@@ -236,37 +272,40 @@ func storedRep[V any](rep weak.Pointer[V], fallback *V) *V {
 // caller that lost the race can return it directly instead of re-reading, avoiding a spurious miss if the GC collects
 // the value in the gap. On a successful store SetResult.Stored is the live value the key now references (the caller's
 // value, or the dedup representative it merged onto). Fresh and Deduped carry the same meaning as in Set.
-func (m *Map[K, V]) SetIfNil(ctx context.Context, key K, value *V, maxTTL time.Time) (SetResult[V], error) {
+//
+// gen must be the value Gen(key) returned before value was loaded. If the key's shard was written since (see gens),
+// the store is refused with Ok false and a nil Prev, and the caller should not cache value.
+func (m *Map[K, V]) SetIfNil(ctx context.Context, key K, value *V, maxTTL time.Time, gen uint64) (SetResult[V], error) {
 	m.initDo()
 	shard := m.choose(key)
 	m.mus[shard].Lock()
+	defer m.mus[shard].Unlock()
 	wp, ok := m.maps[shard].Get(key)
 	if ok {
 		if live := wp.Value(); live != nil {
-			m.mus[shard].Unlock()
 			return SetResult[V]{Prev: live, Replaced: true}, nil
 		}
+	}
+	if m.gens[shard].Load() != gen {
+		return SetResult[V]{}, nil
 	}
 	newWP := weak.Make(value)
 	stored := value
 	var dedup bool
 	if m.tree != nil {
 		m.treeMu.Lock()
+		defer m.treeMu.Unlock()
 		newWP, dedup = m.treeAdd(newWP)
 		if dedup {
 			stored = storedRep(newWP, value)
 		}
 	}
 	oldWP, hadBucket := m.maps[shard].Set(key, newWP, maxTTL)
-	if m.tree != nil {
-		if hadBucket {
-			// Replacing a bucket whose weak pointer had gone nil: drop the reference to its old (now-collected)
-			// representative so the tree entry is reclaimed once nothing else references it.
-			m.treeRelease(oldWP)
-		}
-		m.treeMu.Unlock()
+	if m.tree != nil && hadBucket {
+		// Replacing a bucket whose weak pointer had gone nil: drop the reference to its old (now-collected)
+		// representative so the tree entry is reclaimed once nothing else references it.
+		m.treeRelease(oldWP)
 	}
-	m.mus[shard].Unlock()
 	// Only count a brand-new bucket. Replacing a bucket whose weak pointer had gone nil keeps the same key, which
 	// is already reflected in the count.
 	fresh := !hadBucket
@@ -277,6 +316,12 @@ func (m *Map[K, V]) SetIfNil(ctx context.Context, key K, value *V, maxTTL time.T
 	// StoredUnchanged for symmetry with Set (it is effectively always false on this path).
 	storedUnchanged := hadBucket && oldWP == newWP
 	return SetResult[V]{Stored: stored, Ok: true, Fresh: fresh, Deduped: dedup, StoredUnchanged: storedUnchanged}, nil
+}
+
+// Gen returns the current write generation of key's shard, to pass to SetIfNil after loading a value for key.
+func (m *Map[K, V]) Gen(key K) uint64 {
+	m.initDo()
+	return m.gens[m.choose(key)].Load()
 }
 
 // Filler is a function that will be run when a value is missing from the cache. If this function
@@ -317,21 +362,22 @@ func (m *Map[K, V]) Delete(ctx context.Context, key K, deleter Deleter[K]) (prev
 	m.initDo()
 	shard := m.choose(key)
 	m.mus[shard].Lock()
+	defer m.mus[shard].Unlock()
+	// Bump even when the key is absent or the deleter fails: callers commonly delete the durable record themselves
+	// and then Delete here, and an in-flight fill may hold the pre-delete copy.
+	defer m.gens[shard].Add(1)
 	if deleter != nil {
 		if err := deleter(ctx, key); err != nil {
-			m.mus[shard].Unlock()
 			return nil, false, err
 		}
 	}
 
 	wp, deleted := m.maps[shard].Delete(key)
 	if !deleted {
-		m.mus[shard].Unlock()
 		return nil, false, nil
 	}
 	m.count.Add(-1)
 	m.releaseRep(wp)
-	m.mus[shard].Unlock()
 	return wp.Value(), true, nil
 }
 
@@ -345,28 +391,27 @@ func (m *Map[K, V]) DeleteIfMaxTTL(ctx context.Context, key K, maxTTL time.Time,
 	m.initDo()
 	shard := m.choose(key)
 	m.mus[shard].Lock()
+	defer m.mus[shard].Unlock()
 	if deleter == nil {
 		// No deleter: select and remove the bucket in one traversal. The returned weak pointer carries the refcount
 		// and count bookkeeping that the peek-then-delete path would otherwise get from GetIfMaxTTL.
 		wp, removed := m.maps[shard].DeleteIfMaxTTL(key, maxTTL)
 		if !removed {
-			m.mus[shard].Unlock()
 			return nil, false, nil
 		}
 		m.count.Add(-1)
 		m.releaseRep(wp)
-		m.mus[shard].Unlock()
 		return wp.Value(), true, nil
 	}
 	wp, ok := m.maps[shard].GetIfMaxTTL(key, maxTTL)
 	if !ok {
-		m.mus[shard].Unlock()
 		return nil, false, nil
 	}
+	// The deleter may touch durable storage even if it fails or panics, so invalidate in-flight fills either way.
+	defer m.gens[shard].Add(1)
 	if err := deleter(ctx, key); err != nil {
 		// The TTL condition selected the entry, but the deleter failed. Nothing has been mutated, so leave the
 		// bucket in place; the caller keeps the entry in its expireAfter tree so the next tick retries.
-		m.mus[shard].Unlock()
 		return nil, false, err
 	}
 	// The peek confirmed the bucket matches the TTL condition and we still hold the shard lock, so a plain Delete
@@ -374,7 +419,6 @@ func (m *Map[K, V]) DeleteIfMaxTTL(ctx context.Context, key K, maxTTL time.Time,
 	m.maps[shard].Delete(key)
 	m.count.Add(-1)
 	m.releaseRep(wp)
-	m.mus[shard].Unlock()
 	return wp.Value(), true, nil
 }
 
@@ -383,6 +427,7 @@ func (m *Map[K, V]) DeleteIfNil(key K) (prev *V, deleted bool) {
 	m.initDo()
 	shard := m.choose(key)
 	m.mus[shard].Lock()
+	defer m.mus[shard].Unlock()
 
 	// GetAny, not Get: this is the GC-reclaim liveness path, and a bucket whose value was collected can also be past
 	// its maxTTL deadline. Get hides a past-maxTTL bucket (reporting the key absent), which would leave a poison
@@ -391,12 +436,10 @@ func (m *Map[K, V]) DeleteIfNil(key K) (prev *V, deleted bool) {
 	// and the bucket removed, which then lets the next tick's GetIfMaxTTL miss and stop retrying the deleter.
 	wp, ok := m.maps[shard].GetAny(key)
 	if !ok {
-		m.mus[shard].Unlock()
 		return nil, false
 	}
 	val := wp.Value()
 	if val != nil {
-		m.mus[shard].Unlock()
 		return nil, false
 	}
 
@@ -405,7 +448,6 @@ func (m *Map[K, V]) DeleteIfNil(key K) (prev *V, deleted bool) {
 	// wp.Value() is nil here, but refs is keyed by wp's pointer identity, so releaseRep releases the representative
 	// exactly rather than by the comparator's least-ordering of nil-valued pointers.
 	m.releaseRep(wp)
-	m.mus[shard].Unlock()
 	return val, true
 }
 
@@ -413,16 +455,22 @@ func (m *Map[K, V]) DeleteIfNil(key K) (prev *V, deleted bool) {
 func (m *Map[K, V]) CleanShards() {
 	m.initDo()
 	for shard := range m.maps {
-		m.mus[shard].Lock()
-		for k, v := range m.maps[shard].All() {
-			if v.Value() == nil {
-				if _, deleted := m.maps[shard].Delete(k); deleted {
-					m.count.Add(-1)
-					m.releaseRep(v)
-				}
+		m.cleanShard(shard)
+	}
+}
+
+// cleanShard removes shard's entries with nil values. The unlock is deferred because releaseRep runs the WithDeDupe
+// comparator.
+func (m *Map[K, V]) cleanShard(shard int) {
+	m.mus[shard].Lock()
+	defer m.mus[shard].Unlock()
+	for k, v := range m.maps[shard].All() {
+		if v.Value() == nil {
+			if _, deleted := m.maps[shard].Delete(k); deleted {
+				m.count.Add(-1)
+				m.releaseRep(v)
 			}
 		}
-		m.mus[shard].Unlock()
 	}
 }
 
@@ -464,6 +512,7 @@ func (m *Map[K, V]) initDo() {
 		}
 		scap := m.cap / m.shards
 		m.mus = make([]sync.RWMutex, m.shards)
+		m.gens = make([]atomic.Uint64, m.shards)
 		m.maps = make([]*rhh.Map[K, weak.Pointer[V]], m.shards)
 		for i := 0; i < len(m.maps); i++ {
 			m.maps[i] = rhh.New[K, weak.Pointer[V]](scap)

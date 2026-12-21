@@ -122,6 +122,12 @@ func extractMethods(node ast.Node, fs *token.FileSet, structName string, fieldMa
 		if receiverName != structName {
 			return true
 		}
+		// A method declared without a body is implemented outside Go, in assembly for instance, so there is no
+		// source to copy onto the immutable type.
+		if funcDecl.Body == nil {
+			err = fmt.Errorf("cannot generate immutable version: method %s has no Go body to copy", funcDecl.Name.Name)
+			return false
+		}
 		// Check for mutating fields ... (unchanged)
 		if detectFieldMutation(funcDecl.Body, fieldMap, receiverVar) {
 			err = fmt.Errorf("cannot generate immutable version: method %s mutates fields", funcDecl.Name.Name)

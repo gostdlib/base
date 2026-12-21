@@ -24,18 +24,29 @@ func grpc(ctx context.Context, e Error, callID, customerID string, req any) (any
 
 	any, _ = anypb.New(reqProto) // Skip the error because it doesn't matter if it doesn't convert.
 
+	// Errors not created by E() (such as those wrapped by the gRPC server interceptors) have a nil
+	// or foreign Category/Type. These become CatUnknown/TypeUnknown instead of panicking.
+	cat, _ := e.Category.(Category)
+	typ, _ := e.Type.(Type)
+
+	// Do not send internal error details to the client.
+	msg := e.Error()
+	if cat == CatUnknown || cat == CatInternal {
+		msg = "internal error"
+	}
+
 	pbErr := &pb.Error{
 		Id:       callID,
-		Category: pb.ErrorCategory(e.Category.(Category)),
-		Type:     pb.ErrorType(e.Type.(Type)),
-		Msg:      e.Error(),
+		Category: pb.ErrorCategory(cat),
+		Type:     pb.ErrorType(typ),
+		Msg:      msg,
 		Request:  any,
 	}
 
 	b, err := protojson.Marshal(pbErr)
 	if err == nil {
-		return status.New(catToCode[e.Category.(Category)], bytesToStr(b)), nil
+		return status.New(catToCode[cat], bytesToStr(b)), nil
 	}
 
-	return status.New(catToCode[e.Category.(Category)], e.Error()), nil
+	return status.New(catToCode[cat], msg), nil
 }

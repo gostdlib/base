@@ -1,13 +1,19 @@
 package unary
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"log/slog"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/gostdlib/base/context"
 	grpcContext "github.com/gostdlib/base/context/grpc"
 	"github.com/gostdlib/base/errors"
 	pb "github.com/gostdlib/base/errors/example/proto"
+	"github.com/gostdlib/base/telemetry/log"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -134,8 +140,9 @@ func TestIntercept(t *testing.T) {
 			t.Errorf("TestUnaryIntercept(%s): got err == %s, want err == nil", test.name, err)
 			continue
 		case err != nil:
-			if _, ok := err.(errors.Error); !ok {
-				t.Errorf("TestUnaryIntercept(%s): got err type %T, want errors.Error", test.name, err)
+			// A gRPC status returned by the handler is sent to the client unchanged.
+			if st, ok := status.FromError(err); !ok || st.Code() != codes.Internal || st.Message() != "handler error" {
+				t.Errorf("TestUnaryIntercept(%s): got err %v, want the handler's status unchanged", test.name, err)
 			}
 			continue
 		}
@@ -512,9 +519,9 @@ func TestWithInterceptErrorConversion(t *testing.T) {
 			errConvert: func(ctx context.Context, e errors.Error, meta grpcContext.Metadata) (*status.Status, error) {
 				return nil, fmt.Errorf("conversion failed for error: %s", e.Error())
 			},
-			wantStatus:  false,
-			wantCode:    0,
-			wantMessage: "custom intercept error",
+			wantStatus:  true,
+			wantCode:    uint32(codes.Internal),
+			wantMessage: "internal error",
 			wantErr:     true,
 		},
 		{
@@ -523,8 +530,9 @@ func TestWithInterceptErrorConversion(t *testing.T) {
 			errConvert: func(ctx context.Context, e errors.Error, meta grpcContext.Metadata) (*status.Status, error) {
 				return status.New(codes.Unknown, fmt.Sprintf("wrapped error: %s", e.Error())), nil
 			},
-			wantStatus:  false,
-			wantMessage: "standard error",
+			wantStatus:  true,
+			wantCode:    uint32(codes.Unknown),
+			wantMessage: "wrapped error: standard error",
 			wantErr:     true,
 		},
 		{
@@ -613,6 +621,306 @@ func TestWithInterceptErrorConversion(t *testing.T) {
 
 		if err.Error() != test.wantMessage {
 			t.Errorf("TestWithInterceptErrorConversion(%s): Expected error message '%s', got '%s'", test.name, test.wantMessage, err.Error())
+		}
+	}
+}
+
+func TestInterceptFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		handler    grpc.UnaryHandler
+		errConvert ErrConvert
+		wantCode   codes.Code
+		wantMsg    string
+	}{
+		{
+			name: "Error: plain handler error goes through the converter",
+			handler: func(ctx context.Context, req any) (any, error) {
+				return nil, fmt.Errorf("db password=hunter2")
+			},
+			errConvert: func(ctx context.Context, e errors.Error, meta grpcContext.Metadata) (*status.Status, error) {
+				return status.New(codes.Internal, "sanitized"), nil
+			},
+			wantCode: codes.Internal,
+			wantMsg:  "sanitized",
+		},
+		{
+			name: "Error: converter returning a nil status fails closed",
+			handler: func(ctx context.Context, req any) (any, error) {
+				return nil, fmt.Errorf("db password=hunter2")
+			},
+			errConvert: func(ctx context.Context, e errors.Error, meta grpcContext.Metadata) (*status.Status, error) {
+				return nil, nil
+			},
+			wantCode: codes.Internal,
+			wantMsg:  "internal error",
+		},
+		{
+			name: "Error: handler panic is recovered",
+			handler: func(ctx context.Context, req any) (any, error) {
+				panic("boom")
+			},
+			wantCode: codes.Internal,
+			wantMsg:  "internal error",
+		},
+		{
+			name: "Error: handler panic with an error does not send the error",
+			handler: func(ctx context.Context, req any) (any, error) {
+				panic(fmt.Errorf("db password=hunter2"))
+			},
+			wantCode: codes.Internal,
+			wantMsg:  "internal error",
+		},
+		{
+			name: "Error: handler panic(nil) is recovered",
+			handler: func(ctx context.Context, req any) (any, error) {
+				panic(nil)
+			},
+			wantCode: codes.Internal,
+			wantMsg:  "internal error",
+		},
+		{
+			name: "Error: converter panic is recovered",
+			handler: func(ctx context.Context, req any) (any, error) {
+				return nil, fmt.Errorf("db password=hunter2")
+			},
+			errConvert: func(ctx context.Context, e errors.Error, meta grpcContext.Metadata) (*status.Status, error) {
+				panic(e)
+			},
+			wantCode: codes.Internal,
+			wantMsg:  "internal error",
+		},
+	}
+
+	info := &grpc.UnaryServerInfo{FullMethod: "/service/method"}
+	for _, test := range tests {
+		unary, err := New(t.Context(), test.errConvert)
+		if err != nil {
+			t.Fatalf("TestInterceptFailsClosed(%s): got err == %s, want err == nil", test.name, err)
+		}
+
+		resp, err := unary.Intercept(context.Background(), &pb.HelloReq{Name: "world"}, info, test.handler)
+		if resp != nil {
+			t.Errorf("TestInterceptFailsClosed(%s): got resp %v, want nil", test.name, resp)
+		}
+		st, _ := status.FromError(err)
+		if st.Code() != test.wantCode || st.Message() != test.wantMsg {
+			t.Errorf(
+				"TestInterceptFailsClosed(%s): got %v, want code %v msg %q",
+				test.name, err, test.wantCode, test.wantMsg,
+			)
+		}
+	}
+}
+
+// TestInterceptRequestLog checks that a failed RPC logs the request once, and that WithReqConvert() replaces the
+// conversion or disables request logging.
+func TestInterceptRequestLog(t *testing.T) {
+	// Do not do t.Parallel(), this replaces the default logger.
+
+	buff := &bytes.Buffer{}
+	prev := log.Default()
+	log.Set(slog.New(slog.NewJSONHandler(buff, nil)))
+	t.Cleanup(func() { log.Set(prev) })
+
+	custom := func(ctx context.Context, req any) string { return "custom-request" }
+	tests := []struct {
+		name string
+		opts []Option
+		// want is the request text that should be logged once. If empty, no request should be logged.
+		want string
+	}{
+		{name: "Success: default converter", want: "world"},
+		{name: "Success: custom converter", opts: []Option{WithReqConvert(custom)}, want: "custom-request"},
+		{name: "Success: nil converter disables request logging", opts: []Option{WithReqConvert(nil)}},
+	}
+
+	info := &grpc.UnaryServerInfo{FullMethod: "/service/method"}
+	// The handler creates the error with the ctx it was given, so the error has already captured TestAttr.
+	ctx := context.AddAttrs(context.Background(), slog.String("TestAttr", "test-value"))
+	handler := func(ctx context.Context, req any) (any, error) {
+		return nil, errors.E(ctx, nil, nil, fmt.Errorf("failed"))
+	}
+
+	for _, test := range tests {
+		buff.Reset()
+		unary, err := New(t.Context(), nil, test.opts...)
+		if err != nil {
+			t.Fatalf("TestInterceptRequestLog(%s): got err == %s, want err == nil", test.name, err)
+		}
+		if _, err := unary.Intercept(ctx, &pb.HelloReq{Name: "world"}, info, handler); err == nil {
+			t.Fatalf("TestInterceptRequestLog(%s): got err == nil, want err != nil", test.name)
+		}
+
+		got := buff.Bytes()
+		wantRequests := 0
+		if test.want != "" {
+			wantRequests = 1
+		}
+		if n := bytes.Count(got, []byte(`"Request":`)); n != wantRequests {
+			t.Errorf(
+				"TestInterceptRequestLog(%s): got %d Request attributes in %s, want %d",
+				test.name, n, got, wantRequests,
+			)
+		}
+		if test.want != "" && !bytes.Contains(got, []byte(test.want)) {
+			t.Errorf(
+				"TestInterceptRequestLog(%s): got %s, want the logged request to contain %q",
+				test.name, got, test.want,
+			)
+		}
+		if test.want == "" && bytes.Contains(got, []byte("world")) {
+			t.Errorf("TestInterceptRequestLog(%s): got %s, want the request not logged", test.name, got)
+		}
+		if n := bytes.Count(got, []byte(`"TestAttr":`)); n != 1 {
+			t.Errorf("TestInterceptRequestLog(%s): got %d TestAttr attributes in %s, want 1", test.name, n, got)
+		}
+	}
+}
+
+// TestInterceptErrorLogCategory checks that an errors.Error wrapped by fmt.Errorf is logged with its own Category
+// and log level instead of Unknown.
+func TestInterceptErrorLogCategory(t *testing.T) {
+	// Do not do t.Parallel(), this replaces the default logger.
+
+	buff := &bytes.Buffer{}
+	prev := log.Default()
+	log.Set(slog.New(slog.NewJSONHandler(buff, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { log.Set(prev) })
+
+	ctx := t.Context()
+	base := errors.E(ctx, CatReq, TypeBadRequest, fmt.Errorf("bad"), errors.WithLogLevel(slog.LevelWarn))
+
+	tests := []struct {
+		name         string
+		err          error
+		wantCategory string
+		wantLevel    string
+	}{
+		{
+			name:         "Success: an errors.Error is logged with its Category and level",
+			err:          base,
+			wantCategory: "Request",
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "Success: an fmt.Errorf wrapped errors.Error is logged with its Category and level",
+			err:          fmt.Errorf("handler: %w", base),
+			wantCategory: "Request",
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "Success: a plain error is logged as Unknown at the error level",
+			err:          fmt.Errorf("plain"),
+			wantCategory: "Unknown",
+			wantLevel:    "ERROR",
+		},
+	}
+
+	info := &grpc.UnaryServerInfo{FullMethod: "/service/method"}
+	for _, test := range tests {
+		buff.Reset()
+		unary, err := New(t.Context(), nil, WithReqConvert(nil))
+		if err != nil {
+			t.Fatalf("TestInterceptErrorLogCategory(%s): got err == %s, want err == nil", test.name, err)
+		}
+		handler := func(ctx context.Context, req any) (any, error) { return nil, test.err }
+		if _, err := unary.Intercept(ctx, &pb.HelloReq{Name: "world"}, info, handler); err == nil {
+			t.Fatalf("TestInterceptErrorLogCategory(%s): got err == nil, want err != nil", test.name)
+		}
+
+		var rec struct {
+			Level    string
+			Category string
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(buff.Bytes()), &rec); err != nil {
+			t.Fatalf("TestInterceptErrorLogCategory(%s): could not decode log %s: %s", test.name, buff.Bytes(), err)
+		}
+		if rec.Category != test.wantCategory {
+			t.Errorf("TestInterceptErrorLogCategory(%s): got Category == %q, want %q", test.name, rec.Category, test.wantCategory)
+		}
+		if rec.Level != test.wantLevel {
+			t.Errorf("TestInterceptErrorLogCategory(%s): got level == %q, want %q", test.name, rec.Level, test.wantLevel)
+		}
+	}
+}
+
+type panicHandler struct{ slog.Handler }
+
+func (panicHandler) Handle(context.Context, slog.Record) error { panic("log handler panic") }
+
+// TestInterceptPanicLog checks that a recovered panic or runtime.Goexit() is logged with a stack trace, and that a
+// panic while logging does not escape the interceptor.
+func TestInterceptPanicLog(t *testing.T) {
+	// Do not do t.Parallel(), this replaces the default logger.
+
+	buff := &bytes.Buffer{}
+	prev := log.Default()
+	t.Cleanup(func() { log.Set(prev) })
+
+	info := &grpc.UnaryServerInfo{FullMethod: "/service/method"}
+	tests := []struct {
+		name    string
+		handler grpc.UnaryHandler
+		logger  slog.Handler
+		// want is the text the log should contain. If empty, nothing is checked in the log.
+		want string
+	}{
+		{
+			name:    "panic is logged with a stack trace",
+			handler: func(ctx context.Context, req any) (any, error) { panic("boom") },
+			want:    "panic in RPC /service/method: boom",
+		},
+		{
+			name: "runtime.Goexit() is logged",
+			handler: func(ctx context.Context, req any) (any, error) {
+				runtime.Goexit()
+				return nil, nil
+			},
+			want: "RPC /service/method called runtime.Goexit()",
+		},
+		{
+			name:    "panic in the logger is recovered",
+			handler: func(ctx context.Context, req any) (any, error) { panic("boom") },
+			logger:  panicHandler{slog.NewJSONHandler(buff, nil)},
+		},
+	}
+
+	for _, test := range tests {
+		buff.Reset()
+		if test.logger != nil {
+			log.Set(slog.New(test.logger))
+		} else {
+			log.Set(slog.New(slog.NewJSONHandler(buff, nil)))
+		}
+		unary, err := New(t.Context(), nil)
+		if err != nil {
+			t.Fatalf("TestInterceptPanicLog(%s): got err == %s, want err == nil", test.name, err)
+		}
+
+		// runtime.Goexit() ends the goroutine, so the call is done in its own goroutine.
+		var gotErr error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, gotErr = unary.Intercept(context.Background(), &pb.HelloReq{Name: "world"}, info, test.handler)
+		}()
+		<-done
+
+		if test.want == "" {
+			if status.Code(gotErr) != codes.Internal {
+				t.Errorf("TestInterceptPanicLog(%s): got err %v, want codes.Internal", test.name, gotErr)
+			}
+			continue
+		}
+		got := buff.String()
+		if !strings.Contains(got, test.want) || !strings.Contains(got, `"StackTrace":`) {
+			t.Errorf(
+				"TestInterceptPanicLog(%s): got log %s, want it to contain %q and a StackTrace",
+				test.name, got, test.want,
+			)
 		}
 	}
 }

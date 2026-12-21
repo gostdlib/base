@@ -8,7 +8,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/contrib/instrumentation/host"
 	otelruntime "go.opentelemetry.io/contrib/instrumentation/runtime"
-	"go.opentelemetry.io/otel"
 	otelprometheus "go.opentelemetry.io/otel/exporters/prometheus"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
@@ -35,7 +34,7 @@ func defaultRegistry() registry {
 func initer(meta *resource.Resource, port uint16, reg registry) error {
 	dp := loadDefault()
 	if fmt.Sprintf("%T", dp) == fmt.Sprintf("%T", noop.NewMeterProvider()) {
-		otel.SetMeterProvider(dp)
+		install(dp)
 		return nil
 	}
 
@@ -82,7 +81,7 @@ func initer(meta *resource.Resource, port uint16, reg registry) error {
 	Set(meterProvider)
 
 	// Setup runtime metrics.
-	if err := otelruntime.Start(otelruntime.WithMinimumReadMemStatsInterval(10 * time.Second)); err != nil {
+	if err := otelruntime.Start(otelruntime.WithMinimumRefreshInterval(10 * time.Second)); err != nil {
 		log.Default().Error(fmt.Sprintf("failed to start runtime metrics: %v", err))
 	}
 

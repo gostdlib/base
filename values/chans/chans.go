@@ -6,10 +6,11 @@ values on channels while using context or default statements, this package provi
 package chans
 
 import (
+	"context"
 	"fmt"
 	"iter"
 
-	"github.com/gostdlib/base/context"
+	"github.com/gostdlib/base/concurrency/worker"
 	"github.com/gostdlib/base/values/chans/dynamic"
 )
 
@@ -269,9 +270,17 @@ func Collect[T any](ctx context.Context, ch <-chan T, options ...CollectOption) 
 }
 
 // Merge merges the output of multiple channel outputs into a single channel. The returned channel is closed when
-// all input channels are closed.
+// all input channels are closed. The returned channel must be read until it is closed: if the reader stops
+// early, the merging goroutine blocks forever and the input channels are no longer drained. Use MergeContext
+// if the reader may stop early, such as when it reads with Iter(ctx, ...).
 func Merge[T any](chs ...<-chan T) <-chan T {
-	ctx := context.Background()
+	return MergeContext(context.Background(), chs...)
+}
+
+// MergeContext is Merge, but it also stops when ctx is done. Once ctx is done, the returned channel is closed
+// without waiting for the input channels to close, a value already taken from an input but not yet delivered
+// is dropped, and the input channels are no longer drained, so producers must not rely on Merge to unblock them.
+func MergeContext[T any](ctx context.Context, chs ...<-chan T) <-chan T {
 	if len(chs) == 0 {
 		panic("Merge: no channels provided")
 	}
@@ -301,12 +310,20 @@ func Merge[T any](chs ...<-chan T) <-chan T {
 	if err != nil {
 		panic(err)
 	}
+	// The Action gets the ctx passed to s.All(), so a send blocked on a reader that went away ends with ctx.
+	send := func(ctx context.Context, v T) {
+		select {
+		case out <- v:
+		case <-ctx.Done():
+		}
+	}
 	// One snapshot copy for the whole batch. Registering with AddRecv in a loop is O(len(unique)^2).
-	if err := s.AddRecvAll(func(_ context.Context, v T) { out <- v }, unique...); err != nil {
+	if err := s.AddRecvAll(send, unique...); err != nil {
 		panic(fmt.Sprintf("Merge: %s", err))
 	}
-	_ = context.Pool(ctx).Default().Submit(
-		ctx,
+	// WithoutCancel: Submit declines a job whose ctx is already done, which would leave out open forever.
+	_ = worker.Default().Submit(
+		context.WithoutCancel(ctx),
 		func() {
 			defer close(out)
 			for range s.All(ctx) {
@@ -338,7 +355,7 @@ func Tee[T any](ch <-chan T, out ...chan<- T) {
 		}
 	}
 
-	_ = context.Pool(ctx).Default().Submit(
+	_ = worker.Default().Submit(
 		ctx,
 		func() {
 			for v := range ch {

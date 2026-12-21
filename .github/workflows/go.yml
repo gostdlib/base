@@ -17,14 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Go 1.26 without experiments: github.com/go-json-experiment/json is its own implementation.
-          - go: "1.26.x"
-            goexperiment: ""
-          # Go 1.26 with the json v2 experiment: github.com/go-json-experiment/json aliases the standard library's
-          # encoding/json/v2, and the stdlib json v2 tests (values/isset/stdlib_jsonv2_test.go) run.
-          - go: "1.26.x"
-            goexperiment: "jsonv2"
-          # Go 1.27 turns the json v2 experiment on by default, so the stdlib json v2 tests run here too.
+          # Go 1.27 turns the json v2 experiment on by default: github.com/go-json-experiment/json aliases the
+          # standard library's encoding/json/v2, and the stdlib json v2 tests (values/isset/stdlib_jsonv2_test.go) run.
+          # GOEXPERIMENT=nojsonv2 is not tested: github.com/prometheus/common (via the otel prometheus exporter)
+          # imports encoding/json/v2 under a plain go1.27 build tag, so nothing importing telemetry/otel/metrics builds.
           - go: "1.27.x"
             goexperiment: ""
     env:
@@ -37,7 +33,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go }}
-          # Without this, setup-go uses whatever 1.26.x is pre-cached on the runner, which can lag behind the
+          # Without this, setup-go uses whatever 1.27.x is pre-cached on the runner, which can lag behind the
           # go.mod minimum, and GOTOOLCHAIN=local then refuses to build.
           check-latest: true
 
@@ -56,7 +52,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.26.x"
+          go-version: "1.27.x"
           check-latest: true
 
       - name: Install govulncheck

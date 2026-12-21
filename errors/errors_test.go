@@ -14,13 +14,17 @@ import (
 	"time"
 
 	goctx "github.com/gostdlib/base/context"
+	ictx "github.com/gostdlib/base/internal/context"
 	"github.com/gostdlib/base/telemetry/log"
+	"github.com/gostdlib/base/telemetry/otel/metrics"
 	"github.com/gostdlib/base/telemetry/otel/trace/span"
 
 	"github.com/go-json-experiment/json"
 	"github.com/kylelemons/godebug/pretty"
 
 	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	otelTrace "go.opentelemetry.io/otel/trace"
 )
 
@@ -439,7 +443,7 @@ func TestLog(t *testing.T) {
 			want: map[string]any{
 				"Category":    "Request",
 				"ErrSrc":      "/Users/blah/trees/github.com/gostdlib/base/errors/errors_test.go",
-				"ErrLine":     433,
+				"ErrLine":     437,
 				"ErrTime":     ti.UTC(),
 				"Type":        "BadRequest",
 				"level":       "ERROR",
@@ -460,7 +464,7 @@ func TestLog(t *testing.T) {
 			want: map[string]any{
 				"Category":      "Request",
 				"ErrSrc":        "/Users/blah/trees/github.com/gostdlib/base/errors/errors_test.go",
-				"ErrLine":       453,
+				"ErrLine":       457,
 				"ErrTime":       ti.UTC(),
 				"Type":          "BadRequest",
 				"level":         "ERROR",
@@ -507,6 +511,26 @@ func TestLog(t *testing.T) {
 		got["ErrSrc"] = path.Base(got["ErrSrc"].(string))
 		if diff := pretty.Compare(test.want, got); diff != "" {
 			t.Errorf("TestLog(%s): -want/+got:\n%s", test.name, diff)
+		}
+	}
+}
+
+// TestLogContextAttrsOnce checks that Context attributes captured by E() are not logged a second time by Log().
+func TestLogContextAttrsOnce(t *testing.T) {
+	// Do not do t.Parallel().
+
+	buff := &bytes.Buffer{}
+	prev := log.Default()
+	log.Set(slog.New(slog.NewJSONHandler(buff, nil)))
+	t.Cleanup(func() { log.Set(prev) })
+
+	ctx := goctx.AddAttrs(context.Background(), slog.String("CallID", "call-1"), slog.Any("Tags", []string{"tag-1"}))
+	e := E(ctx, CatReq, TypeBadRequest, errors.New("failed"))
+	e.Log(goctx.AddAttrs(ctx, slog.String("Request", "req-1")))
+
+	for _, want := range []string{`"CallID":"call-1"`, `"Tags":["tag-1"]`, `"Request":"req-1"`} {
+		if got := bytes.Count(buff.Bytes(), []byte(want)); got != 1 {
+			t.Errorf("TestLogContextAttrsOnce: got %d of %s in %s, want 1", got, want, buff.String())
 		}
 	}
 }
@@ -793,5 +817,175 @@ func TestSlogAttrsToOtelAttrs(t *testing.T) {
 		if diff := pretty.Compare(test.want, got); diff != "" {
 			t.Errorf("TestSlogAttrsToOtelAttrs(%s): -want/+got:\n%s", test.name, diff)
 		}
+	}
+}
+
+// fakeCat is a Category whose name is the string itself, so metric tests can use names no other test uses.
+type fakeCat string
+
+func (c fakeCat) Category() string {
+	return string(c)
+}
+
+// fakeType is a Type whose name is the string itself.
+type fakeType string
+
+func (t fakeType) Type() string {
+	return string(t)
+}
+
+// errorKey identifies one time series of the errors_created counter.
+type errorKey struct {
+	Category string
+	Type     string
+}
+
+// readErrorCounts collects r and returns the errors_created counter value for each category and type.
+func readErrorCounts(t *testing.T, r *sdkmetric.ManualReader) map[errorKey]int64 {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	if err := r.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	got := map[errorKey]int64{}
+	for _, scope := range rm.ScopeMetrics {
+		if scope.Scope.Name != "github.com/gostdlib/base/errors" {
+			continue
+		}
+		for _, m := range scope.Metrics {
+			if m.Name != "errors_created" {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			if !ok {
+				t.Fatalf("errors_created: got data type %T, want metricdata.Sum[int64]", m.Data)
+			}
+			for _, dp := range sum.DataPoints {
+				cat, _ := dp.Attributes.Value("error.category")
+				typ, _ := dp.Attributes.Value("error.type")
+				got[errorKey{Category: cat.AsString(), Type: typ.AsString()}] += dp.Value
+			}
+		}
+	}
+	return got
+}
+
+func TestEMetrics(t *testing.T) {
+	t.Parallel()
+
+	type call struct {
+		cat Category
+		typ Type
+		// times is how many times E() is called with cat and typ.
+		times int
+		// rewrap passes the result of E() back into E(), which returns it unchanged.
+		rewrap bool
+	}
+
+	tests := []struct {
+		name  string
+		calls []call
+		want  map[errorKey]int64
+	}{
+		{
+			name:  "Success: every E() call with a Category and Type is counted",
+			calls: []call{{cat: fakeCat("Req"), typ: fakeType("Bad"), times: 5}},
+			want:  map[errorKey]int64{{Category: "Req", Type: "Bad"}: 5},
+		},
+		{
+			name: "Success: each Category and Type pair is counted in its own series",
+			calls: []call{
+				{cat: fakeCat("Req"), typ: fakeType("Bad"), times: 3},
+				{cat: fakeCat("Internal"), typ: fakeType("Disk"), times: 2},
+				{cat: fakeCat("Req"), typ: fakeType("Disk"), times: 1},
+			},
+			want: map[errorKey]int64{
+				{Category: "Req", Type: "Bad"}:       3,
+				{Category: "Internal", Type: "Disk"}: 2,
+				{Category: "Req", Type: "Disk"}:      1,
+			},
+		},
+		{
+			name:  "Success: an Error passed back into E() is not counted a second time",
+			calls: []call{{cat: fakeCat("Req"), typ: fakeType("Bad"), times: 2, rewrap: true}},
+			want:  map[errorKey]int64{{Category: "Req", Type: "Bad"}: 2},
+		},
+		{
+			name:  "Success: an error with only a Type is counted with an empty category",
+			calls: []call{{typ: fakeType("Bad"), times: 1}},
+			want:  map[errorKey]int64{{Category: "", Type: "Bad"}: 1},
+		},
+		{
+			name:  "Success: an error with a nil Category and nil Type is not counted",
+			calls: []call{{times: 3}},
+			want:  map[errorKey]int64{},
+		},
+	}
+
+	for _, test := range tests {
+		r := sdkmetric.NewManualReader()
+		ctx := ictx.SetMeterProvider(t.Context(), sdkmetric.NewMeterProvider(sdkmetric.WithReader(r)))
+
+		for _, c := range test.calls {
+			for i := 0; i < c.times; i++ {
+				err := E(ctx, c.cat, c.typ, errors.New("error"))
+				if c.rewrap {
+					E(ctx, c.cat, c.typ, err)
+				}
+			}
+		}
+
+		if diff := pretty.Compare(test.want, readErrorCounts(t, r)); diff != "" {
+			t.Errorf("TestEMetrics(%s): -want/+got:\n%s", test.name, diff)
+		}
+	}
+}
+
+func TestEMetricsDefaultProvider(t *testing.T) {
+	// Not parallel: installs a process-wide default MeterProvider with metrics.Set().
+	prev := metrics.Default()
+	r := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(r))
+	t.Cleanup(func() {
+		metrics.Set(prev)
+		mp.Shutdown(context.Background())
+	})
+
+	// The context carries no MeterProvider, so E() must use whatever metrics.Default() is at the time of the call.
+	ctx := t.Context()
+	E(ctx, fakeCat("Default"), fakeType("BeforeSet"), errors.New("error"))
+	metrics.Set(mp)
+	E(ctx, fakeCat("Default"), fakeType("AfterSet"), errors.New("error"))
+	E(ctx, fakeCat("Default"), fakeType("AfterSet"), errors.New("error"))
+
+	want := map[errorKey]int64{{Category: "Default", Type: "AfterSet"}: 2}
+	if diff := pretty.Compare(want, readErrorCounts(t, r)); diff != "" {
+		t.Errorf("TestEMetricsDefaultProvider: -want/+got:\n%s", diff)
+	}
+}
+
+func BenchmarkENoop(b *testing.B) {
+	ctx := b.Context()
+	msg := errors.New("error")
+	b.ReportAllocs()
+	for b.Loop() {
+		E(ctx, CatReq, TypeBadRequest, msg)
+	}
+}
+
+func BenchmarkESDK(b *testing.B) {
+	prev := metrics.Default()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewManualReader()))
+	metrics.Set(mp)
+	defer func() {
+		metrics.Set(prev)
+		mp.Shutdown(context.Background())
+	}()
+
+	ctx := b.Context()
+	msg := errors.New("error")
+	b.ReportAllocs()
+	for b.Loop() {
+		E(ctx, CatReq, TypeBadRequest, msg)
 	}
 }

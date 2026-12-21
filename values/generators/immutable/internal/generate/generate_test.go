@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"flag"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"log"
@@ -369,5 +370,61 @@ func TestGenerate(t *testing.T) {
 		if err != nil {
 			t.Errorf("TestGenerate(%s): go build: got err == %s, want err == nil, output:\n%s", test.name, err, string(out))
 		}
+	}
+}
+
+// TestGenerateConstraintStaysOutOfComments checks that a type parameter list spanning lines, through its own layout
+// or a raw string inside a constraint, stays out of the doc comment, where every line after the first would be source.
+func TestGenerateConstraintStaysOutOfComments(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "multi-line interface constraint",
+			src:  "package p\n\ntype S[T interface {\n\t~int\n\tcomparable\n}] struct {\n\tA T\n}\n",
+		},
+		{
+			name: "raw string with newlines in constraint",
+			src:  "package p\n\ntype S[T ~[len(`\nfunc init() { panic(\"injected\") }\n//`)]byte] struct {\n\tA T\n}\n",
+		},
+	}
+
+	for _, test := range tests {
+		fs := token.NewFileSet()
+		node, err := parser.ParseFile(fs, "s.go", test.src, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("TestGenerateConstraintStaysOutOfComments(%s): parsing input: %s", test.name, err)
+		}
+		var b bytes.Buffer
+		found, err := Generate(Args{Node: node, FS: fs, Builder: &b, Target: "S"})
+		if err != nil || !found {
+			t.Errorf("TestGenerateConstraintStaysOutOfComments(%s): got found == %t, err == %v, want found == true, err == nil", test.name, found, err)
+			continue
+		}
+		out, err := parser.ParseFile(token.NewFileSet(), "out.go", b.Bytes(), 0)
+		if err != nil {
+			t.Errorf("TestGenerateConstraintStaysOutOfComments(%s): parsing output: %s", test.name, err)
+			continue
+		}
+		for _, d := range out.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "init" {
+				t.Errorf("TestGenerateConstraintStaysOutOfComments(%s): generated output declares init:\n%s", test.name, b.String())
+			}
+		}
+	}
+}
+
+// TestGenerateBodylessMethod checks that a method implemented outside Go is reported instead of crashing.
+func TestGenerateBodylessMethod(t *testing.T) {
+	const src = "package p\n\ntype S struct {\n\tA int\n}\n\nfunc (s *S) Sum() int\n"
+	fs := token.NewFileSet()
+	node, err := parser.ParseFile(fs, "s.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("TestGenerateBodylessMethod: parsing input: %s", err)
+	}
+	var b bytes.Buffer
+	if _, err := Generate(Args{Node: node, FS: fs, Builder: &b, Target: "S"}); err == nil {
+		t.Errorf("TestGenerateBodylessMethod: got err == nil, want err != nil")
 	}
 }

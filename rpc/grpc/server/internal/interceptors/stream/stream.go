@@ -72,9 +72,21 @@ func New(ctx context.Context, errConvert ErrConvert, options ...Options) (*Inter
 }
 
 // Intercept is a grpc.StreamServerInterceptor that wraps the provided interceptors.
-func (s *Interceptor) Intercept(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+// A panic in the handler is logged and returned to the client as codes.Internal. A call to runtime.Goexit() is logged,
+// as the RPC will not complete.
+func (s *Interceptor) Intercept(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+	ctx := ss.Context()
+	// gRPC runs handlers in their own goroutine without recovery, so a panic would crash the process.
+	// recover() returns nil for runtime.Goexit(), so returned is used to detect it.
+	returned := false
+	defer func() {
+		if r := recover(); r != nil || !returned {
+			err = converters.Recovered(ctx, info.FullMethod, r)
+		}
+	}()
+
 	grpcMeta := grpcContext.Metadata{CallID: mustUUID().String(), Op: info.FullMethod}
-	md, ok := metadata.FromIncomingContext(ss.Context())
+	md, ok := metadata.FromIncomingContext(ctx)
 	if ok {
 		if len(md.Get("CallID")) != 0 {
 			grpcMeta.CallID = md.Get("CallID")[0]
@@ -85,7 +97,6 @@ func (s *Interceptor) Intercept(srv any, ss grpc.ServerStream, info *grpc.Stream
 		}
 	}
 
-	ctx := ss.Context()
 	ctx = context.AddAttrs(
 		ctx,
 		slog.String("CallID", grpcMeta.CallID),
@@ -103,7 +114,12 @@ func (s *Interceptor) Intercept(srv any, ss grpc.ServerStream, info *grpc.Stream
 		ServerStream: ss,
 	}
 	// Call the handler with the wrapped stream
-	return handler(srv, wrapped)
+	err = handler(srv, wrapped)
+	if err != nil {
+		err = wrapped.errLogAndConvert(wrapped.ctx, nil, err, wrapped.md)
+	}
+	returned = true
+	return err
 }
 
 // streamWrap wraps grpc.ServerStream to add interceptors for sending and receiving messages.]
@@ -118,60 +134,36 @@ type streamWrap struct {
 }
 
 // SendMsg is a wrapper around the SendMsg method of the grpc.ServerStream. It calls all the
-// intercepts in the order they were added. If any of the intercepts return an error, it
-// aborts the call and returns the error.
+// intercepts in the order they were added. If any of the intercepts return an error, the message
+// is not sent and the error is returned unchanged. Errors are logged and converted when the handler returns.
 func (s *streamWrap) SendMsg(m any) error {
 	for _, i := range s.intercepts {
 		if err := i.Send(s.ctx, s.md, s.ServerStream, m); err != nil {
-			return s.errLogAndConvert(s.ctx, nil, err, s.md)
+			return err
 		}
 	}
-
-	if err := s.ServerStream.SendMsg(m); err != nil {
-		return s.errLogAndConvert(s.ctx, nil, err, s.md)
-	}
-	return nil
+	return s.ServerStream.SendMsg(m)
 }
 
 // RecvMsg is a wrapper around the RecvMsg method of the grpc.ServerStream. Unlike Send(), RecvMsg
-// will call RecvMsg before it calls the intercepts. If any of the intercepts return an error, it
-// aborts the call and returns the error.
+// will call RecvMsg before it calls the intercepts. Errors, including io.EOF at the end of the
+// stream, are returned unchanged. Errors are logged and converted when the handler returns.
 func (s *streamWrap) RecvMsg(m any) error {
-	err := s.ServerStream.RecvMsg(m)
-	if err != nil {
-		return s.errLogAndConvert(s.ctx, nil, err, s.md)
+	if err := s.ServerStream.RecvMsg(m); err != nil {
+		return err
 	}
-
 	for _, i := range s.intercepts {
 		if err := i.Recv(s.ctx, s.md, m); err != nil {
-			return s.errLogAndConvert(s.ctx, nil, err, s.md)
+			return err
 		}
 	}
 	return nil
 }
 
 func (s *streamWrap) errLogAndConvert(ctx context.Context, req any, err error, md grpcContext.Metadata) error {
-	ctx = context.AddAttrs(ctx, slog.String("Request", converters.Request(ctx, req)))
-
-	var e errors.Error
-	switch v := err.(type) {
-	case errors.Error:
-		e = v
-	default:
-		e = errors.E(ctx, nil, nil, err)
-	}
-
-	e.Log(ctx)
-	if s.errConvert != nil {
-		status, cErr := s.errConvert(ctx, e, md)
-		if cErr != nil {
-			ce := errors.E(ctx, nil, nil, cErr)
-			ce.Log(ctx)
-			return e
-		}
-		return status.Err()
-	}
-	return e
+	logCtx, e := converters.AsError(ctx, err)
+	e.Log(context.AddAttrs(logCtx, slog.String("Request", converters.Request(ctx, req))))
+	return converters.Convert(ctx, err, e, md, s.errConvert)
 }
 
 // mustUUID generates a new UUID v7. If it fails, it panics.

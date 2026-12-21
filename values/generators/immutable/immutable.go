@@ -7,10 +7,10 @@ import (
 	"go/parser"
 	"go/token"
 	"log"
-	"os"
 	"path/filepath"
 
 	"github.com/gostdlib/base/values/generators/immutable/internal/generate"
+	"github.com/gostdlib/base/values/generators/internal/genfile"
 )
 
 var (
@@ -73,7 +73,7 @@ func main() {
 	outputFileName := fmt.Sprintf("%s_immutable.go", *structType)
 
 	// Write the output to the dynamically named file
-	err = os.WriteFile(outputFileName, builder.Bytes(), 0644)
+	err = genfile.Write(outputFileName, builder.Bytes())
 	if err != nil {
 		log.Fatalf("Failed to write output file: %v", err)
 	}

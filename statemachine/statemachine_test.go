@@ -86,6 +86,54 @@ func (c *cyclicCheck) stage2(req Request[data]) Request[data] {
 	return req
 }
 
+func poolStart(req Request[data]) Request[data] {
+	req.Next = poolEnd
+	return req
+}
+
+func poolEnd(req Request[data]) Request[data] {
+	req.Next = nil
+	return req
+}
+
+const nestedCycleStages = `github.com/gostdlib/base/statemachine.(*nestedCycle).start`
+
+// repeat moves back to itself once, which is only an error with CyclicCheck.
+type repeat struct {
+	calls int
+}
+
+func (r *repeat) start(req Request[data]) Request[data] {
+	r.calls++
+	req.Next = nil
+	if r.calls == 1 {
+		req.Next = r.start
+	}
+	return req
+}
+
+// nestedCycle runs poolEnd in a nested state machine with a copy of its own Request, then moves back to itself, which
+// is a cycle. It stops on its third call, so a cycle that is not caught ends the Run instead of looping forever.
+type nestedCycle struct {
+	calls int
+}
+
+func (n *nestedCycle) start(req Request[data]) Request[data] {
+	n.calls++
+	if n.calls == 3 {
+		req.Next = nil
+		return req
+	}
+	sub := req
+	sub.Next = poolEnd
+	if _, err := Run("nested", sub); err != nil {
+		req.Err = err
+		return req
+	}
+	req.Next = n.start
+	return req
+}
+
 func TestStateString(t *testing.T) {
 	t.Parallel()
 
@@ -616,6 +664,98 @@ func TestMethodName(t *testing.T) {
 		got := MethodName(test.fn)
 		if got != test.want {
 			t.Errorf("TestMethodName(%s): got %q, want %q", test.name, got, test.want)
+		}
+	}
+}
+
+// TestRunCyclicCheckPool covers the pooled stage list behind CyclicCheck: it must come back clean for the next Run,
+// and must never be shared with a nested Run or a Request that Run already returned.
+func TestRunCyclicCheckPool(t *testing.T) {
+	opts := []Option{WithRequestOptions(CyclicCheck[data])}
+	newReq := func(next State[data]) Request[data] {
+		return Request[data]{Ctx: context.Background(), Next: next}
+	}
+
+	tests := []struct {
+		name string
+		run  func() error
+	}{
+		{
+			name: "Success: CyclicCheck applied directly detects a repeated state",
+			run: func() error {
+				req, err := CyclicCheck(newReq((&repeat{}).start))
+				if err != nil {
+					return err
+				}
+				_, err = Run("test", req)
+				if !errors.As(err, &ErrCyclic{}) {
+					return fmt.Errorf("got %v, want ErrCyclic", err)
+				}
+				return nil
+			},
+		},
+		{
+			name: "Success: repeated runs of an acyclic state machine",
+			run: func() error {
+				for i := 0; i < 10; i++ {
+					if _, err := Run("test", newReq(poolStart), opts...); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		},
+		{
+			name: "Success: a cyclic error only reports the stages of its own Run",
+			run: func() error {
+				if _, err := Run("test", newReq(poolStart), opts...); err != nil {
+					return err
+				}
+				_, err := Run("test", newReq((&cyclicCheck{}).start), opts...)
+				cErr := ErrCyclic{}
+				if !errors.As(err, &cErr) {
+					return fmt.Errorf("got err == %v, want ErrCyclic", err)
+				}
+				if cErr.Stages != cyclicStages {
+					return fmt.Errorf("got stages == %s, want stages == %s", cErr.Stages, cyclicStages)
+				}
+				return nil
+			},
+		},
+		{
+			name: "Success: resuming a returned Request without CyclicCheck does not check for cycles",
+			run: func() error {
+				req, err := Run("test", newReq(poolStart), opts...)
+				if err != nil {
+					return err
+				}
+				req.Next = (&repeat{}).start
+				_, err = Run("test", req)
+				return err
+			},
+		},
+		{
+			name: "Success: a nested Run with a copy of the Request does not hide a cycle in its parent",
+			run: func() error {
+				_, err := Run("test", newReq((&nestedCycle{}).start), opts...)
+				cErr := ErrCyclic{}
+				if !errors.As(err, &cErr) {
+					return fmt.Errorf("got err == %v, want ErrCyclic", err)
+				}
+				if cErr.SMName != "test" || cErr.Stages != nestedCycleStages {
+					return fmt.Errorf(
+						"got ErrCyclic from %s with stages == %s, want from test with stages == %s",
+						cErr.SMName, cErr.Stages, nestedCycleStages,
+					)
+				}
+				return nil
+			},
+		},
+	}
+
+	for _, test := range tests {
+		if err := test.run(); err != nil {
+			t.Errorf("TestRunCyclicCheckPool(%s): got err == %s, want err == nil", test.name, err)
 		}
 	}
 }

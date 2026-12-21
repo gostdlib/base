@@ -50,13 +50,13 @@ func (m *WProtect[V, C]) Set(v *V) error {
 
 // GetModifySet is a function that allows you to modify the value in a thread-safe manner.
 // The modifier function will receive a copy of the value currently stored by using the type's Copy() method.
+// If the modifier (or Copy()) panics, the stored value is left unchanged and the lock is released.
 func (m *WProtect[V, C]) GetModifySet(modifier func(v *V)) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 
 	v := m.value.Load()
 	n := any(v).(C).Copy()
 	modifier(n)
 	m.value.Store(n)
-
-	m.mu.Unlock()
 }

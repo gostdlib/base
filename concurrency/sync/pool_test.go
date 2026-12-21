@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,20 +18,36 @@ func (i *intType) Reset() {
 }
 
 func TestPool(t *testing.T) {
-	ctx := context.Background()
+	t.Parallel()
+	ctx := t.Context()
 
 	pool := NewPool[*intType](ctx, "", func() *intType { var x intType; return &x }, WithBuffer(10))
+	// These are set by the workers and checked afterwards: a t.Error from a worker would be fine, but a panic in one
+	// takes down the whole test binary instead of failing this test.
+	var gotNil, notReset atomic.Bool
 	lotsa.Ops(
 		1000000,
 		runtime.NumCPU(),
 		func(i, thread int) {
 			x := pool.Get(ctx)
-			defer pool.Put(ctx, x)
-			if x == nil || *x != 0 {
-				panic("bad")
+			if x == nil {
+				gotNil.Store(true)
+				return
 			}
+			if *x != 0 {
+				notReset.Store(true)
+			}
+			// Dirty the value, so that the next Get of it only sees 0 if Put reset it.
+			*x = 1
+			pool.Put(ctx, x)
 		},
 	)
+	if gotNil.Load() {
+		t.Errorf("TestPool: Get returned nil")
+	}
+	if notReset.Load() {
+		t.Errorf("TestPool: Get returned a value that Put did not reset")
+	}
 }
 
 // nonResetter is a concrete type that does NOT implement Resetter.
@@ -231,25 +248,138 @@ func TestPoolPutAllocs(t *testing.T) {
 	}
 }
 
+// TestGet checks that Get uses values held for other Ps before it creates one.
+func TestGet(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	tests := []struct {
+		name string
+		// size is the WithBuffer() size. 0 means no buffer.
+		size int
+		// gets is how many times Get is called.
+		gets int
+		// wantNew is how many of those Gets must create a value.
+		wantNew int
+		// zero uses a zero value Pool instead of one made with NewPool().
+		zero bool
+		// wantPanic is if a Get must panic.
+		wantPanic bool
+	}{
+		{name: "Success: without a buffer every Get on an empty pool creates a value", size: 0, gets: 3, wantNew: 3},
+		{name: "Success: a full buffer serves a Get from every shard", size: 64, gets: 64, wantNew: 0},
+		{name: "Success: Gets past the buffer create values", size: 64, gets: 70, wantNew: 6},
+		{name: "Error: Get on a zero value Pool panics", gets: 1, zero: true, wantPanic: true},
+	}
+
+	for _, test := range tests {
+		created := 0
+		p := NewPool(ctx, "", func() *int { created++; return new(int) }, WithBuffer(test.size))
+		if test.zero {
+			p = &Pool[*int]{}
+		}
+		if p.buffer != nil {
+			// NewPool() makes a shard per P, which is a single shard on a machine with one P, and then no Get has to look
+			// past its own shard. Fix the shards at 8 so that most of the values are always in shards this goroutine's P
+			// does not use.
+			p.buffer = newBuffer[*int](test.size, 8)
+			for _, s := range p.buffer.shards {
+				for s.put(new(int)) {
+				}
+			}
+		}
+		panicked := panics(
+			func() {
+				for i := 0; i < test.gets; i++ {
+					if p.Get(ctx) == nil {
+						t.Errorf("TestGet(%s): Get returned nil", test.name)
+					}
+				}
+			},
+		)
+		if panicked != test.wantPanic {
+			t.Errorf("TestGet(%s): got panic == %v, want panic == %v", test.name, panicked, test.wantPanic)
+			continue
+		}
+		if created != test.wantNew {
+			t.Errorf("TestGet(%s): created %d values, want %d", test.name, created, test.wantNew)
+		}
+	}
+}
+
+// TestGetOrder checks the order Get looks in when its own shard is empty: the sync.Pool first, and only then the
+// shards of the other Ps.
+func TestGetOrder(t *testing.T) {
+	// Sequential: it depends on values staying in the sync.Pool, which a garbage collection forced by another test
+	// (TestCleanup does that) could empty.
+	if raceEnabled {
+		t.Skip("the race detector makes sync.Pool drop values at random")
+	}
+	ctx := t.Context()
+
+	const (
+		pooled   = 1
+		buffered = 2
+	)
+
+	// With one more shard than there are Ps, no P has the last shard as its own. A value put only there can never be
+	// found by a Get in its own shard, on whichever P the Get runs: it is only reachable by stealing.
+	shards := runtime.GOMAXPROCS(0) + 1
+
+	// A garbage collection can still empty the sync.Pool between our Put and Get, in which case getting the buffered
+	// value is right. That cannot keep happening, so it only fails if no attempt gets the pooled value. If Get looked
+	// in the other shards first, every attempt would get the buffered one.
+	const attempts = 5
+	for i := 0; i < attempts; i++ {
+		p := NewPool(ctx, "", func() *int { return new(int) }, WithBuffer(shards))
+		p.buffer = newBuffer[*int](shards, shards)
+		v := buffered
+		if !p.buffer.shards[shards-1].put(&v) {
+			t.Fatalf("TestGetOrder: could not fill the last shard")
+		}
+		// The first value a P puts in a sync.Pool can only be taken by that P. The second can be taken from any P, so
+		// two keep this working if we are moved to another P before the Get.
+		for j := 0; j < 2; j++ {
+			v := pooled
+			p.p.Put(&v)
+		}
+
+		if got := *p.Get(ctx); got == pooled {
+			return
+		}
+	}
+	t.Errorf("TestGetOrder: Get never used the value in the sync.Pool before the values in the other shards, in %d attempts", attempts)
+}
+
 func TestCleanup(t *testing.T) {
-	ctx := context.Background()
+	t.Parallel()
+	ctx := t.Context()
 
 	pool := NewPool[*int](ctx, "", func() *int { var x int; return &x }, WithBuffer(1))
 
 	v := NewCleanup[int](ctx, pool)
 	x := v.V()
 	*x = 1
+
+	if got := pool.buffer.shards[0].state.Load(); got != 0 {
+		t.Fatalf("pool buffer not empty: state %d", got)
+	}
+	// Until here v is reachable, so a GC that ran on its own cannot have put the value back before the check above.
+	runtime.KeepAlive(v)
 	v = nil
 
-	if len(pool.buffer) != 0 {
-		t.Fatalf("pool buffer not empty: %d", len(pool.buffer))
+	// The cleanup runs on another goroutine some time after a GC notices v is gone, so keep collecting until the value
+	// shows up instead of guessing how long that takes.
+	var buffered *int
+	ok := false
+	for deadline := time.Now().Add(10 * time.Second); !ok && time.Now().Before(deadline); {
+		runtime.GC()
+		time.Sleep(time.Millisecond)
+		buffered, ok = pool.buffer.steal()
 	}
-	runtime.GC()
-	time.Sleep(10 * time.Millisecond)
-	if len(pool.buffer) != 1 {
-		t.Fatalf("pool buffer empty after GC: %d", len(pool.buffer))
+	if !ok {
+		t.Fatalf("pool buffer empty after GC")
 	}
-	buffered := <-pool.buffer
 	if *buffered != 1 {
 		t.Fatalf("buffered value not 1: %d", *buffered)
 	}

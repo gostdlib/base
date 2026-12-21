@@ -67,18 +67,14 @@ func (m *Map[K, V]) CompareAndSwap(k K, old, new V) (swapped bool) {
 	m.mus[shard].Lock()
 	defer m.mus[shard].Unlock()
 
-	prev, replaced := m.maps[shard].Set(k, new)
-	if m.IsEqual(prev, old) {
-		return true
-	}
-	// Undo the speculative Set. When the key was absent, prev is the zero value and writing it back would
-	// invent an entry that was never there and inflate Len(), so the undo has to be a Delete.
-	if !replaced {
-		m.maps[shard].Delete(k)
+	// Compare before writing, under the same shard lock, so a panicking IsEqual cannot leave an
+	// unapproved write behind. An absent key reads as the zero value, so a zero old still creates it.
+	prev, _ := m.maps[shard].Get(k)
+	if !m.IsEqual(prev, old) {
 		return false
 	}
-	m.maps[shard].Set(k, prev)
-	return false
+	m.maps[shard].Set(k, new)
+	return true
 }
 
 // Get returns a value for a key.
@@ -141,21 +137,14 @@ func (m *Map[K, V]) SetAccept(key K, value V, accept func(prev V, replaced bool)
 	shard := m.choose(key)
 	m.mus[shard].Lock()
 	defer m.mus[shard].Unlock()
-	prev, replaced = m.maps[shard].Set(key, value)
-	if accept != nil {
-		if !accept(prev, replaced) {
-			// revert unaccepted change
-			if !replaced {
-				// delete the newly set data
-				m.maps[shard].Delete(key)
-			} else {
-				// reset updated data
-				m.maps[shard].Set(key, prev)
-			}
-			var zero V
-			prev, replaced = zero, false
-		}
+	// Ask accept before writing, under the same shard lock, so a panicking accept cannot leave an
+	// unapproved write behind.
+	prev, replaced = m.maps[shard].Get(key)
+	if accept != nil && !accept(prev, replaced) {
+		var zero V
+		return zero, false
 	}
+	m.maps[shard].Set(key, value)
 	return prev, replaced
 }
 
@@ -169,19 +158,16 @@ func (m *Map[K, V]) DeleteAccept(key K, accept func(prev V, deleted bool) bool) 
 	shard := m.choose(key)
 	m.mus[shard].Lock()
 	defer m.mus[shard].Unlock()
-	prev, deleted = m.maps[shard].Delete(key)
-	if accept != nil {
-		if !accept(prev, deleted) {
-			// revert unaccepted change
-			if deleted {
-				// reset updated data
-				m.maps[shard].Set(key, prev)
-			}
-			var zero V
-			prev, deleted = zero, false
-		}
+	// Ask accept before deleting, under the same shard lock, so a panicking accept cannot leave an
+	// unapproved delete behind.
+	prev, deleted = m.maps[shard].Get(key)
+	if accept != nil && !accept(prev, deleted) {
+		var zero V
+		return zero, false
 	}
-
+	if deleted {
+		m.maps[shard].Delete(key)
+	}
 	return prev, deleted
 }
 

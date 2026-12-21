@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -505,5 +506,134 @@ func TestNewApp(t *testing.T) {
 		if resp.StatusCode != test.wantStatus {
 			t.Errorf("TestNewApp(%s): got status %d, want status %d", test.name, resp.StatusCode, test.wantStatus)
 		}
+	}
+}
+
+// TestNewAppIdleConnections checks that clients holding keep-alive connections open cannot lock out a scraper. fasthttp
+// counts every open connection, idle or not, against Concurrency and answers 503 once it is reached.
+func TestNewAppIdleConnections(t *testing.T) {
+	t.Parallel()
+
+	const idle = 32
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("TestNewAppIdleConnections: net.Listen(): %v", err)
+	}
+
+	a := newApp(prometheus.NewRegistry())
+	served := make(chan error, 1)
+	go func() { served <- a.Listener(ln, listenConfig) }()
+	t.Cleanup(
+		func() {
+			if err := a.Shutdown(); err != nil {
+				t.Errorf("TestNewAppIdleConnections: Shutdown(): %v", err)
+			}
+			select {
+			case err := <-served:
+				if err != nil {
+					t.Errorf("TestNewAppIdleConnections: Listener(): %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Errorf("TestNewAppIdleConnections: Listener() did not return after Shutdown()")
+			}
+		},
+	)
+
+	scrape := func(conn net.Conn) (int, error) {
+		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			return 0, err
+		}
+		if _, err := io.WriteString(conn, "GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n"); err != nil {
+			return 0, err
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		_, err = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode, err
+	}
+
+	// Each connection is left open after its scrape, so the server holds it as an idle keep-alive connection.
+	for i := 0; i <= idle; i++ {
+		conn, err := net.DialTimeout("tcp4", ln.Addr().String(), 5*time.Second)
+		if err != nil {
+			t.Fatalf("TestNewAppIdleConnections(conn %d): Dial(): %v", i, err)
+		}
+		t.Cleanup(func() { conn.Close() })
+
+		status, err := scrape(conn)
+		if err != nil {
+			t.Fatalf("TestNewAppIdleConnections(conn %d): got err == %v, want err == nil", i, err)
+		}
+		if status != http.StatusOK {
+			t.Fatalf("TestNewAppIdleConnections(conn %d): got status %d, want %d", i, status, http.StatusOK)
+		}
+	}
+}
+
+// placeholderProvider is the OTel global placeholder, captured at var-init before any test installs a provider.
+var placeholderProvider = otel.GetMeterProvider()
+
+func TestSet(t *testing.T) {
+	// Not parallel: Set mutates package-level state (defaultProvider) and the OTel global provider.
+	origOtel := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(origOtel) })
+	origDefault := defaultProvider.Load()
+	t.Cleanup(func() { defaultProvider.Store(origDefault) })
+
+	sdk := sdkmetric.NewMeterProvider()
+	t.Cleanup(func() { sdk.Shutdown(context.Background()) })
+
+	// The cases run in order: the placeholder case needs a non-placeholder OTel global, which the provider case leaves.
+	tests := []struct {
+		name string
+		set  metric.MeterProvider
+		// wantStored is what loadDefault() returns after Set.
+		wantStored metric.MeterProvider
+		// wantDefault is what Default() and otel.GetMeterProvider() return after Set.
+		wantDefault metric.MeterProvider
+	}{
+		{
+			name:        "Success: Set with a provider makes it the default and the OTel global",
+			set:         sdk,
+			wantStored:  sdk,
+			wantDefault: sdk,
+		},
+		{
+			name:        "Success: Set with the OTel placeholder clears the default and puts the placeholder back as the global",
+			set:         placeholderProvider,
+			wantDefault: placeholderProvider,
+		},
+		{
+			name:        "Success: Set(nil) clears the default and installs a noop OTel global",
+			set:         nil,
+			wantDefault: noop.NewMeterProvider(),
+		},
+	}
+
+	for _, test := range tests {
+		Set(test.set)
+
+		if got := loadDefault(); got != test.wantStored {
+			t.Errorf("TestSet(%s): loadDefault() == %T(%v), want %T(%v)", test.name, got, got, test.wantStored, test.wantStored)
+		}
+		got := Default()
+		if got != test.wantDefault {
+			t.Errorf("TestSet(%s): Default() == %T, want %T", test.name, got, test.wantDefault)
+			continue
+		}
+		if g := otel.GetMeterProvider(); g != test.wantDefault {
+			t.Errorf("TestSet(%s): otel.GetMeterProvider() == %T, want %T", test.name, g, test.wantDefault)
+		}
+		// Default() must stay usable: creating and using an instrument must not panic.
+		c, err := got.Meter("TestSet").Int64UpDownCounter("set_test")
+		if err != nil {
+			t.Errorf("TestSet(%s): Int64UpDownCounter() err == %s, want err == nil", test.name, err)
+			continue
+		}
+		c.Add(t.Context(), 1)
 	}
 }

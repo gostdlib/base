@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+
+	"github.com/kylelemons/godebug/pretty"
 )
 
 // valueResetter has a pointer receiver Reset(), so a valueResetter value does not satisfy Resetter but &v does.
@@ -39,6 +41,43 @@ func TestNextOwner(t *testing.T) {
 	}
 	if a == b {
 		t.Errorf("TestNextOwner: got owner %d twice, want unique owners", a)
+	}
+}
+
+// TestNewOwnedPool checks that NewOwnedPool leaves the options slice it is passed alone, including the spare capacity
+// that other slices of the caller may share.
+func TestNewOwnedPool(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	tests := []struct {
+		name string
+		// spare is the unused capacity of the options slice passed to NewOwnedPool.
+		spare int
+	}{
+		// This row is the control: with no spare capacity any append has to copy, so it passes with or without the clip
+		// in NewOwnedPool(). It shows the check itself is sound when the row below fails.
+		{name: "Success: an options slice with no spare capacity is left alone", spare: 0},
+		{name: "Success: an options slice with spare capacity another slice uses is left alone", spare: 1},
+	}
+
+	for _, test := range tests {
+		base := make([]Option, 0, 1+test.spare)
+		base = append(base, WithBuffer(1))
+		// shared uses the same array as base whenever base has spare capacity, so its WithBuffer(7) sits right where an
+		// append to base would write.
+		shared := append(base, WithBuffer(7))
+
+		NewOwnedPool(ctx, "", func() int { return 0 }, base...)
+
+		got, err := shared[1](opts{})
+		if err != nil {
+			t.Errorf("TestNewOwnedPool(%s): got err == %s, want err == nil", test.name, err)
+			continue
+		}
+		if diff := pretty.Compare(opts{bufferSize: 7}, got); diff != "" {
+			t.Errorf("TestNewOwnedPool(%s): the caller's option was changed: -want/+got:\n%s", test.name, diff)
+		}
 	}
 }
 

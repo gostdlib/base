@@ -1,15 +1,12 @@
 //go:build goexperiment.jsonv2
 
-// These tests prove the isset types work with the standard library's encoding/json/v2. It is on by default in Go 1.27.
-// In Go 1.26 it only exists when built with GOEXPERIMENT=jsonv2, so run them with:
-//
-//	GOEXPERIMENT=jsonv2 go test ./values/isset/
-//
-// The standard library API is reached through stdlib_jsonv2_go126_test.go or stdlib_jsonv2_go127_test.go.
+// These tests prove the isset types work with the standard library's encoding/json/v2. It is on by default in Go 1.27
+// and only missing when built with GOEXPERIMENT=nojsonv2, which the build tag skips.
 
 package isset
 
 import (
+	"encoding/json/v2"
 	"testing"
 
 	"github.com/kylelemons/godebug/pretty"
@@ -18,34 +15,34 @@ import (
 // Compile time assertions that every type implements the standard library json v2 interfaces. If these fail, the
 // standard library silently ignores our methods and tries to marshal the unexported struct fields instead.
 var (
-	_ stdlibMarshalerTo     = Bool{}
-	_ stdlibUnmarshalerFrom = (*Bool)(nil)
-	_ stdlibMarshalerTo     = String{}
-	_ stdlibUnmarshalerFrom = (*String)(nil)
-	_ stdlibMarshalerTo     = Int{}
-	_ stdlibUnmarshalerFrom = (*Int)(nil)
-	_ stdlibMarshalerTo     = Int8{}
-	_ stdlibUnmarshalerFrom = (*Int8)(nil)
-	_ stdlibMarshalerTo     = Int16{}
-	_ stdlibUnmarshalerFrom = (*Int16)(nil)
-	_ stdlibMarshalerTo     = Int32{}
-	_ stdlibUnmarshalerFrom = (*Int32)(nil)
-	_ stdlibMarshalerTo     = Int64{}
-	_ stdlibUnmarshalerFrom = (*Int64)(nil)
-	_ stdlibMarshalerTo     = Uint{}
-	_ stdlibUnmarshalerFrom = (*Uint)(nil)
-	_ stdlibMarshalerTo     = Uint8{}
-	_ stdlibUnmarshalerFrom = (*Uint8)(nil)
-	_ stdlibMarshalerTo     = Uint16{}
-	_ stdlibUnmarshalerFrom = (*Uint16)(nil)
-	_ stdlibMarshalerTo     = Uint32{}
-	_ stdlibUnmarshalerFrom = (*Uint32)(nil)
-	_ stdlibMarshalerTo     = Uint64{}
-	_ stdlibUnmarshalerFrom = (*Uint64)(nil)
-	_ stdlibMarshalerTo     = Float32{}
-	_ stdlibUnmarshalerFrom = (*Float32)(nil)
-	_ stdlibMarshalerTo     = Float64{}
-	_ stdlibUnmarshalerFrom = (*Float64)(nil)
+	_ json.MarshalerTo     = Bool{}
+	_ json.UnmarshalerFrom = (*Bool)(nil)
+	_ json.MarshalerTo     = String{}
+	_ json.UnmarshalerFrom = (*String)(nil)
+	_ json.MarshalerTo     = Int{}
+	_ json.UnmarshalerFrom = (*Int)(nil)
+	_ json.MarshalerTo     = Int8{}
+	_ json.UnmarshalerFrom = (*Int8)(nil)
+	_ json.MarshalerTo     = Int16{}
+	_ json.UnmarshalerFrom = (*Int16)(nil)
+	_ json.MarshalerTo     = Int32{}
+	_ json.UnmarshalerFrom = (*Int32)(nil)
+	_ json.MarshalerTo     = Int64{}
+	_ json.UnmarshalerFrom = (*Int64)(nil)
+	_ json.MarshalerTo     = Uint{}
+	_ json.UnmarshalerFrom = (*Uint)(nil)
+	_ json.MarshalerTo     = Uint8{}
+	_ json.UnmarshalerFrom = (*Uint8)(nil)
+	_ json.MarshalerTo     = Uint16{}
+	_ json.UnmarshalerFrom = (*Uint16)(nil)
+	_ json.MarshalerTo     = Uint32{}
+	_ json.UnmarshalerFrom = (*Uint32)(nil)
+	_ json.MarshalerTo     = Uint64{}
+	_ json.UnmarshalerFrom = (*Uint64)(nil)
+	_ json.MarshalerTo     = Float32{}
+	_ json.UnmarshalerFrom = (*Float32)(nil)
+	_ json.MarshalerTo     = Float64{}
+	_ json.UnmarshalerFrom = (*Float64)(nil)
 )
 
 // stdlibConfig is a config struct where every field must distinguish "not provided" from the zero value.
@@ -149,7 +146,7 @@ func TestStdlibMarshal(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		b, err := stdlibMarshal(test.val)
+		b, err := json.Marshal(test.val)
 		if err != nil {
 			t.Errorf("TestStdlibMarshal(%s): got err == %s, want err == nil", test.name, err)
 			continue
@@ -259,7 +256,7 @@ func TestStdlibUnmarshal(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		err := stdlibUnmarshal([]byte(test.input), test.into)
+		err := json.Unmarshal([]byte(test.input), test.into)
 		switch {
 		case err == nil && test.wantErr:
 			t.Errorf("TestStdlibUnmarshal(%s): got err == nil, want err != nil", test.name)

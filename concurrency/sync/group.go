@@ -56,6 +56,15 @@ func (e *Errors) Add(i int, err error) {
 	e.errs = append(e.errs, IndexErr{Index: i, Err: err})
 }
 
+// take removes and returns all the errors added to the Errors. This is thread-safe.
+func (e *Errors) take() []error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	errs := e.errs
+	e.errs = nil
+	return errs
+}
+
 // Errors returns all the errors added to the Errors. This is thread-safe.
 func (e *Errors) Errors() []error {
 	e.mu.Lock()
@@ -136,7 +145,8 @@ type Group struct {
 	// finished and then reset to nil to allow reuse.
 	CancelOnErr context.CancelFunc
 	// Backoff is an optional backoff to use for retries.
-	// If nil, no retries will be done.
+	// If nil, no retries will be done. When set, only the final error (once retries are
+	// exhausted or the Context is cancelled) is recorded and passed to CancelOnErr.
 	Backoff *exponential.Backoff
 }
 
@@ -213,9 +223,9 @@ func (w *Group) Go(ctx context.Context, f func(ctx context.Context) error, optio
 }
 
 // execute is a helper function that executes the function f and handles the
-// incrementing of the WaitGroup, count and total counters. Decrementing is handled in executeFn.
-// This determines if the Group has a backoff set and calls the appropriate function
-// that handles execution.
+// incrementing of the WaitGroup, count and total counters. Each call is undone exactly once, either
+// by executeFn when the job runs (regardless of how many retry attempts it makes) or by declined
+// when the Pool refuses the job. It either spins off a goroutine or submits the work to the pool.
 func (w *Group) execute(ctx context.Context, f func(ctx context.Context) error, opts goOpts) {
 	w.wg.Add(1)
 	w.count.Add(1)
@@ -225,54 +235,11 @@ func (w *Group) execute(ctx context.Context, f func(ctx context.Context) error, 
 		opts.backoff = w.Backoff
 	}
 
-	if opts.backoff == nil {
-		w.noBackoff(ctx, f, opts)
-		return
-	}
-	w.withBackoff(ctx, f, opts)
-}
-
-// noBackoff is a helper function that executes the function f and handles the
-// case where we don't have a backoff set. This will determine if we are using a pool or not
-// and either spins off a goroutine or submits the work to the pool.
-func (w *Group) noBackoff(ctx context.Context, f func(ctx context.Context) error, opts goOpts) {
 	if w.Pool == nil {
 		go w.executeFn(ctx, f, opts)
 		return
 	}
 	if !w.Pool.Submit(ctx, func() { w.executeFn(ctx, f, opts) }) {
-		w.declined(ctx, opts)
-	}
-}
-
-// withBackoff is a helper function that executes the function f and handles the
-// case where we have a backoff set. This will determine if we are using a pool or not
-// and either spins off a goroutine or submits the work to the pool.
-func (w *Group) withBackoff(ctx context.Context, f func(ctx context.Context) error, opts goOpts) {
-	if w.Pool == nil {
-		go func() {
-			opts.backoff.Retry(
-				ctx,
-				func(ctx context.Context, record exponential.Record) error {
-					return w.executeFn(ctx, f, opts)
-				},
-			)
-		}()
-		return
-	}
-
-	submitted := w.Pool.Submit(
-		ctx,
-		func() {
-			opts.backoff.Retry(
-				ctx,
-				func(ctx context.Context, record exponential.Record) error {
-					return w.executeFn(ctx, f, opts)
-				},
-			)
-		},
-	)
-	if !submitted {
 		w.declined(ctx, opts)
 	}
 }
@@ -290,26 +257,36 @@ func (w *Group) declined(ctx context.Context, opts goOpts) {
 	}
 }
 
-// executeFn is a helper function that executes the function f and handles the
-// decrementing of the count and wg.Done() calls. It also handles the application
-// of errors to the Group.
-func (w *Group) executeFn(ctx context.Context, f func(context.Context) error, opts goOpts) error {
+// executeFn is a helper function that executes the function f, retrying it with opts.backoff if set,
+// and handles the decrementing of the count and wg.Done() calls. It runs once per execute() call, so the
+// accounting stays balanced no matter how many attempts the backoff makes. Only the final error (after
+// any retries) is recorded and triggers CancelOnErr.
+func (w *Group) executeFn(ctx context.Context, f func(context.Context) error, opts goOpts) {
 	defer w.count.Add(-1)
 	defer w.wg.Done()
 
 	if err := context.Cause(ctx); err != nil {
 		w.recErr(opts.index, err)
-		return err
+		return
 	}
 
-	if err := f(ctx); err != nil {
+	var err error
+	if opts.backoff == nil {
+		err = f(ctx)
+	} else {
+		err = opts.backoff.Retry(
+			ctx,
+			func(ctx context.Context, _ exponential.Record) error {
+				return f(ctx)
+			},
+		)
+	}
+	if err != nil {
 		w.recErr(opts.index, err)
 		if w.CancelOnErr != nil {
 			w.CancelOnErr()
 		}
-		return err
 	}
-	return nil
 }
 
 // Running returns the number of goroutines that are currently running.
@@ -317,7 +294,8 @@ func (w *Group) Running() int {
 	return int(w.count.Load())
 }
 
-// Wait blocks until all goroutines are finshed. The passed Context cannot be cancelled.
+// Wait blocks until all goroutines are finshed. The passed Context cannot be cancelled. The returned error only
+// holds the errors from the Go() calls since the previous Wait(), and later use of the Group does not change it.
 func (w *Group) Wait(ctx context.Context) error {
 	defer w.reset()
 
@@ -333,10 +311,13 @@ func (w *Group) Wait(ctx context.Context) error {
 		w.CancelOnErr = nil
 	}
 
-	if w.errors.Errors() == nil {
+	// Hand the caller its own Errors and empty ours, so a reused Group does not report a previous
+	// round's errors and a caller holding an earlier result does not see it change.
+	errs := w.errors.take()
+	if len(errs) == 0 {
 		return nil
 	}
-	return &w.errors
+	return &Errors{errs: errs}
 }
 
 // waitOTELStart is called when Wait() is called and will log information to the span.

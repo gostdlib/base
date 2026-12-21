@@ -39,14 +39,14 @@ func (s *Set[E]) Contains(v E) bool {
 // Members returns all the members of the Set. This is a copy of the entries in the Set.
 // This returned slice is has random order. This is a new slice and can be modified without affecting the Set, but modifying
 // the elements themselves will affect the Set if they are reference types.
-// Not thread safe.
+// Thread safe, but not a point-in-time snapshot: values added or removed while Members runs may or may not be included.
 func (s *Set[E]) Members() []E {
 	if s.m.Len() == 0 {
 		return nil
 	}
 
 	result := make([]E, 0, s.m.Len())
-	for k, _ := range s.m.All() {
+	for k, _ := range s.m.All(sync.WithLock()) {
 		result = append(result, k)
 	}
 
@@ -54,12 +54,13 @@ func (s *Set[E]) Members() []E {
 }
 
 // String returns a string representation of the Set. This implements the fmt.Stringer interface.
-// Not thread safe.
+// Thread safe, with the same snapshot caveat as Members.
 func (s *Set[E]) String() string {
 	return fmt.Sprintf("%v", s.Members())
 }
 
 // Union returns a new Set that is the union of the two Sets. This creates a new Set.
+// Thread safe, with the same snapshot caveat as Members.
 func (s *Set[E]) Union(s2 *Set[E]) Set[E] {
 	result := Set[E]{}
 	result.Add(s.Members()...)
@@ -68,7 +69,7 @@ func (s *Set[E]) Union(s2 *Set[E]) Set[E] {
 }
 
 // Intersection returns a new Set that is the intersection of the two Sets.
-// This is not thread safe.
+// Thread safe, with the same snapshot caveat as Members.
 func (s *Set[E]) Intersection(s2 *Set[E]) Set[E] {
 	result := Set[E]{}
 	for _, v := range s.Members() {

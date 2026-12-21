@@ -940,6 +940,69 @@ func TestMerge(t *testing.T) {
 	}
 }
 
+// TestMergeContext checks that a done ctx closes the returned channel without a reader having to drain it. The
+// merging goroutine drops the value it holds instead of waiting for a reader that went away, so only values already
+// buffered in the returned channel are delivered.
+func TestMergeContext(t *testing.T) {
+	tests := []struct {
+		name         string
+		cancelBefore bool
+	}{
+		{name: "Success: ctx done while the merging goroutine waits on a reader that stopped reading"},
+		{name: "Success: ctx done before MergeContext is called", cancelBefore: true},
+	}
+
+	for _, test := range tests {
+		const total = 10
+		in := make(chan int, total) // Never closed, so only ctx can end the merge.
+		for i := range total {
+			in <- i
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		if test.cancelBefore {
+			cancel()
+		}
+		out := MergeContext(ctx, (<-chan int)(in))
+
+		want := 0
+		if !test.cancelBefore {
+			<-out
+			// Stop reading and wait until the returned channel is full and the merging goroutine holds one more value.
+			deadline := time.Now().Add(5 * time.Second)
+			for len(out) < cap(out) || len(in) > total-2-cap(out) {
+				if time.Now().After(deadline) {
+					t.Fatalf("TestMergeContext(%s): merging goroutine never filled the returned channel", test.name)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			cancel()
+			// Still not reading: the merging goroutine must give up on its send because of ctx, not because of a reader.
+			time.Sleep(20 * time.Millisecond)
+			want = cap(out)
+		}
+
+		got := 0
+		timeout := time.After(5 * time.Second)
+	drain:
+		for {
+			select {
+			case _, ok := <-out:
+				if !ok {
+					break drain
+				}
+				got++
+			case <-timeout:
+				t.Errorf("TestMergeContext(%s): returned channel was not closed after ctx was done", test.name)
+				break drain
+			}
+		}
+		if got != want {
+			t.Errorf("TestMergeContext(%s): got %d values after ctx was done, want %d", test.name, got, want)
+		}
+		cancel()
+	}
+}
+
 // TestTee uses unbuffered outputs with a concurrent reader on each, which is the shape that actually exercises Tee's
 // blocking send. Tee's documented panic for a repeated output channel is not covered here: it fires inside the pool
 // worker, where no caller can recover it, so triggering it would take the test binary down with it.

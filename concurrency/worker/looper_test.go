@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/kylelemons/godebug/pretty"
 )
@@ -515,5 +516,43 @@ func TestChanSeq2Indices(t *testing.T) {
 	}
 	if !slices.Equal(values, wantValues) {
 		t.Errorf("TestChanSeq2Indices: got values %v, want %v", values, wantValues)
+	}
+}
+
+// TestRegressionSeqCancelOnErrorNotCanceledOnReturn verifies that WithCancelOnError does not cancel the
+// context passed to functions just because Seq returned, and that the context is released once they finish.
+func TestRegressionSeqCancelOnErrorNotCanceledOnReturn(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	pool, err := New(ctx, "")
+	if err != nil {
+		t.Fatalf("TestRegressionSeqCancelOnErrorNotCanceledOnReturn: failed to create pool: %v", err)
+	}
+	defer pool.Close(ctx)
+
+	type result struct {
+		ctx context.Context
+		err error
+	}
+	release := make(chan struct{})
+	results := make(chan result, 1)
+	f := func(ctx context.Context, k int, v int) error {
+		<-release
+		results <- result{ctx: ctx, err: ctx.Err()}
+		return nil
+	}
+
+	Seq(ctx, pool, SliceSeq2([]int{0}), f, WithCancelOnError())
+	close(release)
+
+	r := <-results
+	if r.err != nil {
+		t.Fatalf("TestRegressionSeqCancelOnErrorNotCanceledOnReturn: function saw canceled ctx with no error: %v", r.err)
+	}
+	select {
+	case <-r.ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatalf("TestRegressionSeqCancelOnErrorNotCanceledOnReturn: ctx was not released after all functions finished")
 	}
 }

@@ -2,6 +2,9 @@ package worker
 
 import (
 	"context"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -181,5 +184,110 @@ func TestQueueClose(t *testing.T) {
 	case <-done:
 	case <-time.After(100 * time.Millisecond):
 		t.Fatal("Submit after Close() hung unexpectedly")
+	}
+}
+
+// TestRegressionQueueSubmitAfterCanceledWait verifies that a Submit following a Wait that returned on ctx
+// cancellation cannot race the abandoned Wait. Previously Wait parked a goroutine in sync.WaitGroup.Wait that
+// outlived the call, so a later Submit could crash the process with "WaitGroup is reused before previous Wait
+// has returned".
+func TestRegressionQueueSubmitAfterCanceledWait(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	q := Default().Limited(ctx, "", 1).PriorityQueue(8)
+	defer q.Close()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if err := q.Submit(ctx, QJob{Work: runtime.Gosched}); err != nil {
+			t.Fatalf("TestRegressionQueueSubmitAfterCanceledWait: Submit failed: %v", err)
+		}
+		wctx, cancel := context.WithTimeout(ctx, time.Microsecond)
+		_ = q.Wait(wctx)
+		cancel()
+	}
+
+	if err := q.Wait(ctx); err != nil {
+		t.Fatalf("TestRegressionQueueSubmitAfterCanceledWait: Wait failed: %v", err)
+	}
+}
+
+// TestRegressionQueueWaitCanceledNoLeak verifies that a Wait that returns on ctx cancellation does not leave a
+// goroutine blocked until the queue drains. Not parallel because it counts goroutines.
+func TestRegressionQueueWaitCanceledNoLeak(t *testing.T) {
+	ctx := t.Context()
+	q := Default().Limited(ctx, "", 1).PriorityQueue(1)
+	defer q.Close()
+
+	block := make(chan struct{})
+	defer close(block)
+	if err := q.Submit(ctx, QJob{Work: func() { <-block }}); err != nil {
+		t.Fatalf("TestRegressionQueueWaitCanceledNoLeak: Submit failed: %v", err)
+	}
+
+	const waits = 200
+	before := runtime.NumGoroutine()
+	for i := 0; i < waits; i++ {
+		wctx, cancel := context.WithTimeout(ctx, time.Millisecond)
+		err := q.Wait(wctx)
+		cancel()
+		if err == nil {
+			t.Fatalf("TestRegressionQueueWaitCanceledNoLeak: Wait returned nil while a job was running")
+		}
+	}
+	if grown := runtime.NumGoroutine() - before; grown > waits/10 {
+		t.Errorf("TestRegressionQueueWaitCanceledNoLeak: goroutines grew by %d after %d canceled Waits", grown, waits)
+	}
+}
+
+// TestRegressionQueueWaitConcurrentSubmit verifies that Wait can run while other goroutines Submit, and that a Wait made
+// after a Submit only returns once that job has run. Previously Submit called Add on the sync.WaitGroup that Wait
+// waited on, so a Submit landing as the queue drained could crash the process with "WaitGroup is reused before
+// previous Wait has returned".
+func TestRegressionQueueWaitConcurrentSubmit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// limit is the size of the Limited pool the queue runs jobs on.
+		limit int
+	}{
+		{name: "one job runs at a time", limit: 1},
+		{name: "every submitter's job can run at once", limit: 4},
+	}
+
+	const (
+		submitters = 4
+		rounds     = 300
+	)
+	for _, test := range tests {
+		// Bounds a Wait that never returns, so it is reported instead of hanging the test.
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		q := Default().Limited(ctx, "", test.limit).PriorityQueue(submitters)
+
+		var wg sync.WaitGroup
+		for range submitters {
+			wg.Go(func() {
+				for range rounds {
+					var ran atomic.Bool
+					if err := q.Submit(ctx, QJob{Work: func() { ran.Store(true) }}); err != nil {
+						t.Errorf("TestRegressionQueueWaitConcurrentSubmit(%s): Submit failed: %v", test.name, err)
+						return
+					}
+					if err := q.Wait(ctx); err != nil {
+						t.Errorf("TestRegressionQueueWaitConcurrentSubmit(%s): Wait failed: %v", test.name, err)
+						return
+					}
+					if !ran.Load() {
+						t.Errorf("TestRegressionQueueWaitConcurrentSubmit(%s): Wait returned before the job ran", test.name)
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+		q.Close()
+		cancel()
 	}
 }

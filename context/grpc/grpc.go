@@ -3,12 +3,9 @@ package grpc
 
 import (
 	"context"
-	"unique"
 )
 
 type metadataKey struct{}
-
-var zeroMetadata = unique.Make(Metadata{})
 
 // Metadata is a struct that contains metadata about an RPC call.
 type Metadata struct {
@@ -23,7 +20,7 @@ type Metadata struct {
 
 // IsZero returns true if the RPCMetadata is the zero value.
 func (r Metadata) IsZero() bool {
-	return unique.Make(r) == zeroMetadata
+	return r == Metadata{}
 }
 
 // SetRPCMetadata attaches RPCMetadata to the context. This will normally be set by the middleware

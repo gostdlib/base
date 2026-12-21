@@ -8,7 +8,7 @@ import (
 	"fmt"
 )
 
-// ImGeneric[T any, X comparable] is an immutable version of Generic[T any, X comparable].
+// ImGeneric[T, X] is an immutable version of Generic[T, X].
 // Record comment.
 type ImGeneric[T any, X comparable] struct {
 	id            uint64 // ID comment.

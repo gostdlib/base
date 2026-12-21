@@ -10,8 +10,12 @@
 package main
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -1231,5 +1235,75 @@ func TestGolden(t *testing.T) {
 				t.Errorf("%s: got(%d)\n====\n%q====\nexpected(%d)\n====\n%q", test.name, len(got), got, len(test.output), test.output)
 			}
 		})
+	}
+}
+
+// TestLineCommentMapNameQuoted covers the map form, used past 10 runs, where -linecomment names are arbitrary
+// comment text: a quote, backslash or backtick in one must stay inside the generated name string.
+func TestLineCommentMapNameQuoted(t *testing.T) {
+	const input = `package test
+
+type Sparse int
+
+const (
+	s0  Sparse = 0  // a" + _x; func init() { panic("injected") }; const _x = "
+	s2  Sparse = 2  // back\slash
+	s4  Sparse = 4  // c` + "`" + `tick
+	s6  Sparse = 6  // d
+	s8  Sparse = 8  // e
+	s10 Sparse = 10 // f
+	s12 Sparse = 12 // g
+	s14 Sparse = 14 // h
+	s16 Sparse = 16 // i
+	s18 Sparse = 18 // j
+	s20 Sparse = 20 // k
+	s22 Sparse = 22 // l
+)
+`
+	absFile := filepath.Join(t.TempDir(), "sparse.go")
+	if err := os.WriteFile(absFile, []byte(input), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// nil, not t.Logf: go/packages logs the go command's environment, which can include credentials in GOPROXY.
+	pkgs := loadPackages([]string{absFile}, nil, "", true, nil)
+	if len(pkgs) != 1 {
+		t.Fatalf("TestLineCommentMapNameQuoted: got %d parsed packages, want 1", len(pkgs))
+	}
+	values := findValues("Sparse", pkgs[0])
+	g := Generator{pkg: pkgs[0], logf: t.Logf}
+	g.Printf("package test\n\nimport \"strconv\"\n")
+	g.generate("Sparse", values)
+
+	f, err := parser.ParseFile(token.NewFileSet(), "", g.format(), 0)
+	if err != nil {
+		t.Fatalf("TestLineCommentMapNameQuoted: generated source does not parse: %s", err)
+	}
+	var want strings.Builder
+	for _, v := range values {
+		want.WriteString(v.name)
+	}
+	var got string
+	for _, d := range f.Decls {
+		switch d := d.(type) {
+		case *ast.FuncDecl:
+			if d.Name.Name == "init" {
+				t.Errorf("TestLineCommentMapNameQuoted: generated source declares init")
+			}
+		case *ast.GenDecl:
+			for _, s := range d.Specs {
+				vs, ok := s.(*ast.ValueSpec)
+				if !ok || vs.Names[0].Name != "_Sparse_name" {
+					continue
+				}
+				lit, ok := vs.Values[0].(*ast.BasicLit)
+				if !ok {
+					t.Fatalf("TestLineCommentMapNameQuoted: _Sparse_name is not a single string literal")
+				}
+				got, _ = strconv.Unquote(lit.Value)
+			}
+		}
+	}
+	if got != want.String() {
+		t.Errorf("TestLineCommentMapNameQuoted: got _Sparse_name == %q, want %q", got, want.String())
 	}
 }
