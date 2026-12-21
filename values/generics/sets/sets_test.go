@@ -2,6 +2,9 @@ package sets
 
 import (
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -131,5 +134,56 @@ func TestIntersection(t *testing.T) {
 	}
 	if !intersection.Contains(3) {
 		t.Errorf("Intersection does not contain expected element 3")
+	}
+}
+
+// TestConcurrentMembers reads the Set with every method that walks its members while other goroutines add and remove
+// values. Run it with -race. Without locking, a torn read can also return a value that was never added, or crash.
+func TestConcurrentMembers(t *testing.T) {
+	keys := make([]string, 512)
+	valid := make(map[string]bool, len(keys))
+	for i := range keys {
+		keys[i] = strings.Repeat("k", 1+i%64) + strconv.Itoa(i)
+		valid[keys[i]] = true
+	}
+	other := Set[string]{}
+	other.Add(keys...)
+
+	var s Set[string]
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20000; i++ {
+				k := keys[(i*7+g)%len(keys)]
+				if i%2 == 0 {
+					s.Add(k)
+				} else {
+					s.Remove(k)
+				}
+			}
+		}()
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		for _, m := range s.Members() {
+			if !valid[m] {
+				t.Errorf("TestConcurrentMembers: got member %q, which was never added", m)
+			}
+		}
+		_ = s.String()
+		_ = s.Union(&other)
+		_ = s.Intersection(&other)
 	}
 }

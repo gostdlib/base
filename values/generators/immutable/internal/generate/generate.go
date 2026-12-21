@@ -181,7 +181,7 @@ import (
 	{{- end }}
 )
 
-// {{.Name}}{{.GenericParams}} is an immutable version of {{.OriginalName}}{{.GenericParams}}.
+// {{.Name}}{{.GenericUsage}} is an immutable version of {{.OriginalName}}{{.GenericUsage}}.
 {{- if .Comment }}
 {{ docComment .Comment }}
 {{- end }}

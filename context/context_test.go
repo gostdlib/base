@@ -5,9 +5,13 @@ import (
 	"log/slog"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gostdlib/base/concurrency/background"
+	"github.com/gostdlib/base/concurrency/worker"
 	"github.com/gostdlib/base/telemetry/log"
 	"github.com/gostdlib/base/telemetry/otel/metrics"
 
@@ -158,6 +162,45 @@ func TestTasks(t *testing.T) {
 		if got != test.want {
 			t.Errorf("TestTasks() = %v, want %v", got, test.want)
 		}
+	}
+}
+
+func TestBackgroundTaskPool(t *testing.T) {
+	// Background tasks always run on the default worker pool, so a fully occupied limited pool carried by the
+	// manager's context must not hold a scheduled task back.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	p, err := worker.New(ctx, "context-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close(context.Background())
+	limited := p.Limited(ctx, "limited", 1)
+	release := make(chan struct{})
+	defer close(release)
+	if !limited.Submit(ctx, func() { <-release }) {
+		t.Fatal("could not occupy the limited pool")
+	}
+
+	m := background.New(SetPool(ctx, limited))
+	defer func() {
+		if err := m.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	var calls atomic.Int32
+	task, err := m.Schedule(ctx, "scheduled", background.Every(time.Hour), func(context.Context) error {
+		calls.Add(1)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Fire(); err != nil {
+		t.Fatalf("Fire() = %v, want nil (the task must not wait on the context's occupied limited pool)", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("scheduled calls = %d, want 1", got)
 	}
 }
 
@@ -477,5 +520,67 @@ func TestLogAttrs(t *testing.T) {
 	}
 	if frame.Line != wantLine {
 		t.Errorf("TestLoggerLogAttrsContextAttrs(caller): got line %d, want %d", frame.Line, wantLine)
+	}
+}
+
+func TestBackgroundConcurrentReset(t *testing.T) {
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 1000; j++ {
+				if Background() == nil {
+					t.Error("TestBackgroundConcurrentReset: Background() returned nil")
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < 1000; i++ {
+		ResetBackground()
+	}
+	wg.Wait()
+	if Background() == nil {
+		t.Error("TestBackgroundConcurrentReset: Background() returned nil after resets")
+	}
+}
+
+// TestBackgroundResetNotLost checks that once ResetBackground() returns, Background() is built from the current
+// defaults even while other goroutines are rebuilding it. init.Service() relies on this after it sets the defaults.
+func TestBackgroundResetNotLost(t *testing.T) {
+	orig := log.Default()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	defer func() {
+		close(stop)
+		wg.Wait()
+		log.Set(orig)
+		ResetBackground()
+	}()
+
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					ResetBackground()
+					Background()
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 2000; i++ {
+		l := slog.New(slog.DiscardHandler)
+		log.Set(l)
+		ResetBackground()
+		if got := Background().Value(loggerKey{}); got != l {
+			t.Fatalf("TestBackgroundResetNotLost(iteration %d): Background() has a logger set before ResetBackground()", i)
+		}
 	}
 }

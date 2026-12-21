@@ -80,9 +80,9 @@ func (c *Filtered) ShouldSample(params sdkTrace.SamplingParameters) sdkTrace.Sam
 		return sdkTrace.SamplingResult{Decision: sdkTrace.RecordAndSample}
 	}
 
-	filters := *c.filters.Load()
-	if len(filters) > 0 {
-		for _, f := range filters {
+	// filters is nil until ReplaceFilters()/SetDefaultFilters() is called.
+	if filters := c.filters.Load(); filters != nil {
+		for _, f := range *filters {
 			if f.Match(params.ParentContext) {
 				return sdkTrace.SamplingResult{Decision: sdkTrace.RecordAndSample}
 			}

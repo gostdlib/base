@@ -134,15 +134,16 @@ import (
 	"unsafe"
 
 	"github.com/Azure/retry/exponential"
+	"github.com/gostdlib/base/concurrency/sync"
 	goctx "github.com/gostdlib/base/context"
 	ictx "github.com/gostdlib/base/internal/context"
 	ierr "github.com/gostdlib/base/internal/errors"
 	"github.com/gostdlib/base/telemetry/log"
-	"github.com/gostdlib/base/telemetry/otel/metrics"
 	"github.com/gostdlib/base/telemetry/otel/trace/span"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 
 	otelTrace "go.opentelemetry.io/otel/trace"
 )
@@ -196,7 +197,9 @@ type Error struct {
 	// Msg is the message of the error.
 	Msg error
 	// MsgOveride is the message that should be used in place of the error message. This can happen
-	// if the error message is sensitive or contains PII.
+	// if the error message is sensitive or contains PII. It is used by Error(), Log() and tracing.
+	// Use WithMsgOverride() so that it is applied before the error is recorded on the trace span;
+	// setting this field after E() returns does not change what was already recorded on the span.
 	MsgOverride string
 
 	// File is the file that the error was created in. This is automatically
@@ -282,14 +285,24 @@ func WithLogLevel(level slog.Level) EOption {
 	}
 }
 
-var now = time.Now
-
-// E creates a new Error with the given parameters. If the message is already an Error, it will be returned instead.
-func E(ctx context.Context, c Category, t Type, msg error, options ...EOption) Error {
-	if e, ok := msg.(Error); ok {
+// WithMsgOverride sets Error.MsgOverride. Use this instead of setting the field after E() returns
+// so that the original (possibly sensitive) message is not recorded on the trace span.
+// If the message passed to E() is already an Error, the override is applied to the returned Error, but that
+// Error was recorded on its trace span when it was created, so use WithMsgOverride() when creating it.
+func WithMsgOverride(msg string) EOption {
+	return func(e ierr.EOpts) ierr.EOpts {
+		e.MsgOverride = msg
 		return e
 	}
+}
 
+var now = time.Now
+
+// E creates a new Error with the given parameters. If the message is already an Error, it will be returned instead,
+// with only WithMsgOverride() applied to it.
+// A new Error increments the errors_created counter (meter "github.com/gostdlib/base/errors") with the attributes
+// error.category and error.type, using the MeterProvider attached to ctx or else metrics.Default().
+func E(ctx context.Context, c Category, t Type, msg error, options ...EOption) Error {
 	opts := ierr.EOpts{CallNum: 1, LogLevel: slog.LevelError}
 
 	// Apply local options.
@@ -300,6 +313,14 @@ func E(ctx context.Context, c Category, t Type, msg error, options ...EOption) E
 	// Apply call specific options.
 	for _, o := range ictx.EOptions(ctx) {
 		opts = o(opts)
+	}
+
+	if e, ok := msg.(Error); ok {
+		// Dropping a requested override here would expose the message the caller asked to hide.
+		if opts.MsgOverride != "" {
+			e.MsgOverride = opts.MsgOverride
+		}
+		return e
 	}
 
 	_, filename, line, ok := runtime.Caller(opts.CallNum)
@@ -331,9 +352,10 @@ func E(ctx context.Context, c Category, t Type, msg error, options ...EOption) E
 		LogLevel:   opts.LogLevel,
 		attrs:      attrs,
 	}
+	e.MsgOverride = opts.MsgOverride
 
 	e.trace(ctx, opts.SuppressTraceErr)
-	e.metrics()
+	e.metrics(ctx)
 	return e
 }
 
@@ -568,18 +590,56 @@ func (e Error) trace(ctx context.Context, suppressTraceErr bool) {
 
 const meterName = "github.com/gostdlib/base/errors"
 
-// metrics records the error in the metrics system using the Category() and Type() as the metric name
-// in the format: <Category>.<Type>.
-func (e Error) metrics() {
-	var mp = metrics.Default()
-	if mp == nil {
-		return // No metrics system, nothing to do.
-	}
-	m := mp.Meter(meterName)
-	if m == nil {
-		return // No meter, nothing to do.
-	}
+// counterName is the name of the counter that E() increments, with the error's category and type as attributes.
+const counterName = "errors_created"
 
+// Attribute keys on the errors_created counter.
+const (
+	categoryKey = attribute.Key("error.category")
+	typeKey     = attribute.Key("error.type")
+)
+
+var counterOpts = []metric.Int64CounterOption{metric.WithDescription("Errors created by errors.E(), by category and type.")}
+
+// cachedCounter is the errors_created counter created from mp.
+type cachedCounter struct {
+	mp metric.MeterProvider
+	c  metric.Int64Counter
+}
+
+// lastCounter caches the counter of the last pointer-typed MeterProvider counter() saw, so the common case of one
+// provider for the life of the process does not pay for a meter and instrument lookup on every E() call.
+var lastCounter sync.AtomicValue[cachedCounter]
+
+// counter returns the errors_created counter from mp. Only a provider whose dynamic type is a pointer (as the SDK's
+// is) is cached: comparing it with == cannot panic, which is not true of an arbitrary user-supplied provider. Others,
+// such as the noop provider, create the counter on each call, which for them costs nothing. The false return means the
+// counter could not be created; the error is not logged because E() would log it on every call.
+func counter(mp metric.MeterProvider) (metric.Int64Counter, bool) {
+	if mp == nil {
+		return nil, false // reflect.TypeOf(nil).Kind() would panic, and E() must never panic.
+	}
+	ptr := reflect.TypeOf(mp).Kind() == reflect.Pointer
+	if ptr {
+		if cc, ok := lastCounter.LoadOk(); ok && cc.mp == mp {
+			return cc.c, true
+		}
+	}
+	c, err := mp.Meter(meterName).Int64Counter(counterName, counterOpts...)
+	if err != nil {
+		return nil, false
+	}
+	if ptr {
+		lastCounter.Store(cachedCounter{mp: mp, c: c})
+	}
+	return c, true
+}
+
+// metrics adds one to the errors_created counter with the attributes error.category (Category.Category()) and
+// error.type (Type.Type()). An error with neither a category nor a type is not counted. The MeterProvider is looked
+// up on every call, from ctx or else metrics.Default(), so a provider installed later with metrics.Set() is used.
+// Metrics must never make E() fail: if the counter cannot be created the error is simply not counted.
+func (e Error) metrics(ctx context.Context) {
 	catStr := ""
 	typStr := ""
 	if e.Category != nil {
@@ -593,8 +653,11 @@ func (e Error) metrics() {
 		return // No category or type, nothing to do.
 	}
 
-	n := fmt.Sprintf("%s.%s", catStr, typStr)
-	m.Int64Counter(n)
+	c, ok := counter(ictx.MeterProvider(ctx))
+	if !ok || !c.Enabled(ctx) {
+		return
+	}
+	c.Add(ctx, 1, metric.WithAttributes(categoryKey.String(catStr), typeKey.String(typStr)))
 }
 
 // Log logs the error with the given callID and customerID for easy lookup. Also
@@ -609,7 +672,12 @@ func (e Error) Log(ctx context.Context) {
 	logAttrs := e.LogAttrs(ctx)
 	var attrs = make([]slog.Attr, 0, 3+len(logAttrs)+len(ctxAttrs))
 	attrs = append(attrs, logAttrs...)
-	attrs = append(attrs, ctxAttrs...)
+	for _, ca := range ctxAttrs {
+		// E() already captured the Context attributes that existed when the error was created.
+		if !containsAttr(e.attrs, ca) {
+			attrs = append(attrs, ca)
+		}
+	}
 
 	if f, ok := e.Msg.(LogAttrer); ok {
 		attrs = append(attrs, f.LogAttrs(ctx)...)
@@ -621,7 +689,26 @@ func (e Error) Log(ctx context.Context) {
 		}
 	}
 
-	log.Default().LogAttrs(ctx, e.LogLevel, e.Msg.Error(), attrs...)
+	log.Default().LogAttrs(ctx, e.LogLevel, e.Error(), attrs...)
+}
+
+func containsAttr(attrs []slog.Attr, a slog.Attr) bool {
+	for _, b := range attrs {
+		if attrEqual(b, a) {
+			return true
+		}
+	}
+	return false
+}
+
+// attrEqual is slog.Attr.Equal, but compares non-comparable values (which make Equal panic) with reflect.DeepEqual.
+func attrEqual(a, b slog.Attr) (eq bool) {
+	defer func() {
+		if recover() != nil {
+			eq = a.Key == b.Key && reflect.DeepEqual(a.Value.Any(), b.Value.Any())
+		}
+	}()
+	return a.Equal(b)
 }
 
 // bytesToStr converts a byte slice to a string without copying the data.

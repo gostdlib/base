@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gostdlib/base/concurrency/background"
@@ -27,14 +28,15 @@ import (
 // Types for keys used to attach clients to the context.
 type (
 	loggerKey  struct{}
-	poolKey    struct{}
+	poolKey    = internalCtx.PoolKey
 	tasksKey   struct{}
 	attrsKey   struct{}
 	metricsKey = internalCtx.MetricsKey
 )
 
-var contextOnce sync.Once
-var backgroundContext Context
+// backgroundMu serializes building and resetting backgroundContext.
+var backgroundMu sync.Mutex
+var backgroundContext atomic.Pointer[Context]
 
 // Background returns a non-nil, empty [Context]. It is never canceled, and has no deadline.
 // It is typically used by the main function, initialization, and tests, and as the top-level
@@ -48,21 +50,28 @@ var backgroundContext Context
 //
 // These can be accessed using the Audit()/Log()/Metrics functions.
 func Background() Context {
-	contextOnce.Do(
-		func() {
-			ctx := context.Background()
-			backgroundContext = Attach(ctx)
-		},
-	)
-	return backgroundContext
+	if ctx := backgroundContext.Load(); ctx != nil {
+		return *ctx
+	}
+
+	backgroundMu.Lock()
+	defer backgroundMu.Unlock()
+	if ctx := backgroundContext.Load(); ctx != nil {
+		return *ctx
+	}
+	ctx := Attach(context.Background())
+	backgroundContext.Store(&ctx)
+	return ctx
 }
 
 // ResetBackground resets the cached background context, forcing it to be
 // rebuilt with current defaults on the next call to Background().
 // This is called by init.Service() after all defaults have been configured.
+// It is safe to call concurrently with Background().
 func ResetBackground() {
-	contextOnce = sync.Once{}
-	backgroundContext = nil
+	backgroundMu.Lock()
+	defer backgroundMu.Unlock()
+	backgroundContext.Store(nil)
 }
 
 // Attach attaches the audit, logger, and metrics clients to the context.
@@ -255,10 +264,7 @@ func MeterProvider(ctx Context) metric.MeterProvider {
 // mostly useful in tests that want to capture metrics with a reader-backed provider without mutating the
 // process-global default that every other goroutine reads.
 func SetMeterProvider(ctx Context, p metric.MeterProvider) Context {
-	if p == nil {
-		panic("cannot call SetMeterProvider() with nil MeterProvider")
-	}
-	return WithValue(ctx, metricsKey{}, p)
+	return internalCtx.SetMeterProvider(ctx, p)
 }
 
 // NewSpan creates a new child span object from the span stored in Context. If that Span is

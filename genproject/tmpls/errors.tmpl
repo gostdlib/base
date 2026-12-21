@@ -110,6 +110,12 @@ func WithLogLevel(level Level) EOption {
 	return errors.WithLogLevel(level)
 }
 
+// WithMsgOverride replaces the error message in client responses, logs and traces. Use this when the
+// error message is sensitive or contains PII.
+func WithMsgOverride(msg string) EOption {
+	return errors.WithMsgOverride(msg)
+}
+
 // Level is the importance or severity of a log event. The higher the level, the more important
 // or severe the event.
 type Level = errors.Level

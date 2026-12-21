@@ -17,6 +17,8 @@ type EOpts struct {
 	// LogLevel is the log level to use when logging this error. This defaults to slog.LevelError,
 	// but can be overridden with WithLogLevel().
 	LogLevel slog.Level
+	// MsgOverride replaces the error message everywhere it is emitted (client, logs, traces).
+	MsgOverride string
 }
 
 // EOption is an optional argument for E().

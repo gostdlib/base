@@ -15,7 +15,7 @@ Note: These packages are going through their paces, so some changes may occur.
 
 This is a set of foundational packages for building Go services. These packages provide:
 
-- **Structured Errors** - Automatic file/line capture, OTEL trace integration, metrics, and smart logging
+- **Structured Errors** - Automatic file/line capture, OTEL trace integration, an error counter by category and type, and smart logging
 - **Unified Context** - Single context carrying logger, metrics, worker pool, and background tasks
 - **Worker Pools** - Goroutine reuse with metrics, limited pools, and safe group primitives
 - **Background Tasks** - Tracked background goroutines with automatic restart and metrics
@@ -156,7 +156,7 @@ If you are not interested in `Category` and `Type` for your projects, you can el
 func GetUser(ctx context.Context, id string) (*User, error) {
     user, err := db.FindUser(ctx, id)
     if err != nil {
-        // Automatically captures file:line, adds to trace, increments metrics.
+        // Automatically captures file:line, adds to trace, increments the errors_created counter.
         return nil, errors.E(ctx, errors.CatInternal, errors.TypeNotFound, fmt.Errorf("user %s not found: %w", id, err))
     }
     return user, nil
@@ -169,7 +169,7 @@ When you create an error with `errors.E()`:
 
 1. **File and line are captured** - Know exactly where the error originated
 2. **Added to OTEL trace** - If a span exists, the error is recorded
-3. **Metrics incremented** - Counter for `Category.Type` is incremented
+3. **Metrics incremented** - The `errors_created` counter (meter `github.com/gostdlib/base/errors`) is incremented with the attributes `error.category` and `error.type`. An error with neither a category nor a type is not counted
 4. **No duplicate logging** - Error is only logged when you call `.Log()` at the service boundary
 
 ```go

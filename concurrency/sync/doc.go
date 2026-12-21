@@ -65,24 +65,29 @@ additional safety and functionality over the standard library version in that it
 that you cannot put the wrong type into the pool. It also provides some advanced functionality for resetting
 types that implement the Resetter interface. Finally it is tied in with Open Telemetry to provide metrics.
 
-Using it as a replacement for Pool is as follows:
+A Pool must be created with NewPool(), the zero value cannot be used. Using it as a replacement for sync.Pool is as
+follows:
 
-	p := sync.Pool[*bytes.Buffer]{
-		New: func() *Bytes.Buffer {
-			return bytes.NewBuffer(make([]byte, 0, 1024))
-		},
-	}
-	b := p.Get(ctx)
-	defer p.Put(b)
-
-If you want to get all the benefits of Pool metrics, create the Pool with NewPool():
-
-	p := sync.NewPool[*bytes.Buffer](
+	p := sync.NewPool(
 		ctx,
-		name: "bufferPool",
-		func() *Bytes.Buffer {
+		"bufferPool",
+		func() *bytes.Buffer {
 			return bytes.NewBuffer(make([]byte, 0, 1024))
 		},
+	)
+	b := p.Get(ctx)
+	defer p.Put(ctx, b)
+
+To keep values that the garbage collector will not take away, as it does with the ones in a sync.Pool, add
+WithBuffer(). The buffer is split up per P, so it does not make the Ps contend with each other:
+
+	p := sync.NewPool(
+		ctx,
+		"bufferPool",
+		func() *bytes.Buffer {
+			return bytes.NewBuffer(make([]byte, 0, 1024))
+		},
+		sync.WithBuffer(4*runtime.GOMAXPROCS(0)),
 	)
 
 OwnedPool is a Pool that tags each value it hands out with an OwnerID from NextOwner(). Only that owner can access

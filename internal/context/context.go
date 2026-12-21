@@ -8,7 +8,6 @@ import (
 	"github.com/gostdlib/base/telemetry/otel/metrics"
 
 	"go.opentelemetry.io/otel/metric"
-	metricsnoop "go.opentelemetry.io/otel/metric/noop"
 )
 
 // EOptionKey is a key for the context that stores an errors.EOption.
@@ -17,21 +16,28 @@ type EOptionKey struct{}
 // MetricsKey is a key for the context that stores a metrics.MeterProvider.
 type MetricsKey struct{}
 
+// PoolKey is a key for the context that stores a worker.Pool.
+type PoolKey struct{}
+
 // ShouldTraceKey is a key for the context that stores a bool.
 type ShouldTraceKey struct{}
 
-// MeterProvider returns a metric.MeterProvider attached to the context. If no meter provider is attached,
-// it returns metrics.Default(). This may be a noop provider.
+// MeterProvider returns a metric.MeterProvider attached to the context. If no meter provider is attached, or the
+// attached value is not a metric.MeterProvider, it returns metrics.Default(). This may be a noop provider.
 func MeterProvider(ctx context.Context) metric.MeterProvider {
-	a := ctx.Value(MetricsKey{})
-	if a == nil {
+	l, ok := ctx.Value(MetricsKey{}).(metric.MeterProvider)
+	if !ok {
 		return metrics.Default()
 	}
-	l, ok := a.(metric.MeterProvider)
-	if !ok {
-		return metricsnoop.NewMeterProvider()
-	}
 	return l
+}
+
+// SetMeterProvider attaches a non-nil meter provider to the returned context.
+func SetMeterProvider(ctx context.Context, p metric.MeterProvider) context.Context {
+	if p == nil {
+		panic("cannot call SetMeterProvider() with nil MeterProvider")
+	}
+	return context.WithValue(ctx, MetricsKey{}, p)
 }
 
 // ShouldTrace returns true if the request has had SetShouldTrace called on it.

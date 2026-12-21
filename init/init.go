@@ -142,6 +142,7 @@ import (
 	"github.com/gostdlib/base/concurrency/worker"
 	bctx "github.com/gostdlib/base/context"
 	"github.com/gostdlib/base/env/detect"
+	"github.com/gostdlib/base/internal/meterstate"
 	"github.com/gostdlib/base/telemetry/log"
 	"github.com/gostdlib/base/telemetry/otel/metrics"
 	"github.com/gostdlib/base/telemetry/otel/trace"
@@ -273,9 +274,6 @@ type initOpts struct {
 	// sampleRate is the sample rate for the default trace provider. It cannot be combined with disableTrace or
 	// traceProvider. If not set, the trace package's default rate is used.
 	sampleRate isset.Float64
-
-	pool      *worker.Pool
-	noDefault bool
 }
 
 // validate checks the options for settings that cannot be used together.
@@ -386,26 +384,12 @@ func WithTraceSampleRate(r float64) Option {
 }
 
 // WithMetricsPort sets the port to use for the metrics server. If not provided, then this defaults to
-// port 2223.
+// port 2223. The server listens on all interfaces without authentication so Prometheus can scrape it. If that port
+// can be reached from outside your trust boundary, restrict it with a network policy or firewall, or turn metrics off
+// with WithMeterProvider(noop.NewMeterProvider()).
 func WithMetricsPort(p uint16) Option {
 	return func(opts *initOpts) error {
 		opts.metricsPort = p
-		return nil
-	}
-}
-
-// WithPool sets the worker pool to use for the service. If not provided, then this defaults to
-// a worker.Pool with runtime.NumCPUs() workers (this number is based on the Uber gomaxprocs package).
-// The pool grows and shrinks with use. See package worker documentation for more.  If you provide a pool,
-// this will set the default pool to this pool unless you set noDefault to true. The pool cannot be a
-// Limited pool; passing one is an error.
-func WithPool(p *worker.Pool, noDefault bool) Option {
-	return func(opts *initOpts) error {
-		if p != nil && p.Limit() != 0 {
-			return fmt.Errorf("WithPool cannot be passed a Limited pool as the default pool")
-		}
-		opts.pool = p
-		opts.noDefault = noDefault
 		return nil
 	}
 }
@@ -424,6 +408,19 @@ func WithPool(p *worker.Pool, noDefault bool) Option {
 // - Setup tracing
 // - Integrates various clients and error packages with each other
 // - Run user provided initializers
+//
+// Metrics: instruments created before the first meter provider is installed in the process (for example the default
+// worker pool and background manager, when a context is built at var-init) report through that first provider from then
+// on. A later Service() call that installs a different provider (usually repeated calls in tests, or a provider passed
+// to metrics.Set() before Service() that differs from WithMeterProvider()) rebuilds the default worker pool and the
+// default background manager on the new provider; the replaced ones are left running for contexts that still hold
+// them. A repeated Service() with the same provider, or with none when one is already installed, rebuilds nothing.
+//
+// Worker pool: the default pool is the one worker.Default() creates on first use, with runtime.NumCPUs() workers.
+// Install a custom default with worker.Set() (it panics on a nil or Limited pool). Background tasks use whatever
+// worker.Default() is when each task runs, so they follow a worker.Set() made before or after Service(). A context
+// created before the worker.Set() still returns the old pool from context.Pool(); Service() resets the cached
+// context.Background() when it finishes, so a worker.Set() made before Service() is what it carries.
 func Service(args InitArgs, options ...Option) {
 	// In case of panic in the Service().
 	defer func() {
@@ -461,6 +458,10 @@ type setup struct {
 	detectInit  func()
 	traceInit   func(bool, isset.Float64) error
 	metricsInit func(*resource.Resource, uint16) error
+
+	// rebind is set by packageInits when this Service() call replaced a meter provider that was installed earlier in
+	// the process. The default pool and background manager are then rebuilt on the new provider by defaultsInit.
+	rebind bool
 }
 
 // newSetup creates a new setup state machine.
@@ -515,6 +516,9 @@ func (s setup) gcSetup() (stateFn, error) {
 func (s setup) packageInits() (stateFn, error) {
 	s.detectInit()
 	s.inProd = detect.Env().Prod()
+	if err := detect.Env().Err; err != nil {
+		s.logMsgs = append(s.logMsgs, fmt.Sprintf("environment detection failed, assuming production: %v", err))
+	}
 
 	if s.opts.traceProvider != nil {
 		trace.Set(s.opts.traceProvider)
@@ -532,6 +536,9 @@ func (s setup) packageInits() (stateFn, error) {
 		return nil, fmt.Errorf("could not create a OTEL resource for service name: %w", err)
 	}
 
+	installedBefore := meterstate.Installed()
+	before := metrics.Default()
+
 	if s.opts.metricProvider != nil {
 		metrics.Set(s.opts.metricProvider)
 	}
@@ -539,14 +546,12 @@ func (s setup) packageInits() (stateFn, error) {
 	if err := s.metricsInit(rsc, s.opts.metricsPort); err != nil {
 		return nil, err
 	}
-
-	// This ensures that the default background tasks gets the init'd metrics.
-	background.Set(background.New(context.Background()))
-	p, err := worker.New(context.Background(), "defaultPool")
-	if err != nil {
-		return nil, fmt.Errorf("could not create default worker pool: %w", err)
-	}
-	worker.Set(p)
+	// The default worker pool is not rebuilt on the first installation. worker.Default() creates it on first use, and a
+	// pool created before this point (for example by a context built at var-init) has instruments that report through
+	// the first provider installed (see metrics.Default()), so rebuilding it would only orphan the pool those contexts
+	// hold. Those instruments stay with the first provider, so when this call replaced a provider installed earlier
+	// (repeated Service() calls, or metrics.Set() with another provider before Service()), defaultsInit rebuilds them.
+	s.rebind = installedBefore && !sameProvider(before, metrics.Default())
 	return s.loggerSetup, nil
 }
 
@@ -572,20 +577,46 @@ func (s setup) loggerSetup() (stateFn, error) {
 		}
 	}
 	log.Set(logger)
-	return s.poolInit, nil
+	return s.defaultsInit, nil
 }
 
-// poolInit is responsible for setting up the worker pool. If a pool is provided, it will be set as the default pool.
-// If not provided, it will be set to a pool with runtime.NumCPUs() workers when Default() is called the first time.
-func (s setup) poolInit() (stateFn, error) {
-	if s.opts.pool != nil && !s.opts.noDefault {
-		if p := worker.Default(); p != nil {
-			log.Default().Error("something is setting the default worker pool before init.Service() and also passing WithPool to Service(), shutting down the old pool")
-			p.Close(context.Background())
-			log.Default().Error("old pool closed")
-		}
-		worker.Set(s.opts.pool)
+// sameProvider reports whether a and b are the same meter provider. Providers whose type cannot be compared are
+// reported as different, so the defaults are rebuilt rather than left on a provider that may have been replaced.
+func sameProvider(a, b metric.MeterProvider) bool {
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	switch {
+	case ta != tb:
+		return false
+	case ta == nil:
+		return true
+	case !ta.Comparable():
+		return false
 	}
+	return a == b
+}
+
+// defaultsInit rebuilds the default worker pool and background manager when this Service() call replaced a meter
+// provider installed earlier in the process (s.rebind). Their instruments (the pool's metrics and the manager's task
+// metrics) are bound to the provider they were created with, and instruments created before the first installation
+// report to that first provider, so after a change both are rebuilt on the new one. On the first installation nothing
+// is rebuilt: the default pool worker.Default() creates on first use, and the default background manager, are the ones
+// contexts created before Service() already hold.
+//
+// A replaced pool or manager is not closed: contexts created before still hold it (and any Sub or Limited pool of
+// it). A Submit on a closed pool panics with a send on a closed channel, and closing a manager stops the tasks
+// registered on it and rejects later registrations.
+func (s setup) defaultsInit() (stateFn, error) {
+	if !s.rebind {
+		return s.customInits, nil
+	}
+	ctx := context.Background()
+	p, err := worker.New(ctx, "defaultPool")
+	if err != nil {
+		return nil, fmt.Errorf("could not create default worker pool: %w", err)
+	}
+	worker.Set(p)
+	// The new manager's task metrics use the new provider; its tasks run on whatever worker.Default() is when they run.
+	background.Set(background.New(ctx))
 	return s.customInits, nil
 }
 

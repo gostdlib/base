@@ -479,6 +479,34 @@ func TestReframe(t *testing.T) {
 			want: []byte(``),
 		},
 		{
+			name: "Success: control characters in fields are escaped",
+			line: []byte(`{"time":"2025-09-09T12:00:00Z","level":"info\u001b[2J","file":"/a\r.go","line":1,` +
+				`"msg":"x\u001b]0;t\u0007\u009b\u007f\ty"}`),
+			want: []byte("[INFO\\u001b[2J][12:00:00][.../a\\u000d.go:1]: x\\u001b]0;t\\u0007\\u009b\\u007f\ty"),
+		},
+		{
+			name: "Success: message continuation lines are indented so they cannot forge an entry",
+			line: []byte(`{"time":"2025-09-09T12:00:00Z","level":"info","file":"/a.go","line":1,` +
+				`"msg":"x\n[ERROR][12:00:00][.../auth.go:9]: forged\n\tat main.go"}`),
+			want: []byte("[INFO][12:00:00][.../a.go:1]: x\n\t[ERROR][12:00:00][.../auth.go:9]: forged\n\t\tat main.go"),
+		},
+		{
+			name: "Success: newlines and tabs in the level and file are escaped",
+			line: []byte(`{"time":"2025-09-09T12:00:00Z","level":"info\n[ERROR]","file":"/a\t\n.go","line":1,"msg":"x"}`),
+			want: []byte("[INFO\\u000a[ERROR]][12:00:00][.../a\\u0009\\u000a.go:1]: x"),
+		},
+		{
+			name: "Success: line separators and bidi overrides are escaped",
+			line: []byte(`{"time":"2025-09-09T12:00:00Z","level":"info","file":"/a\u202e.go","line":1,` +
+				`"msg":"x\u2028y\u2029z\u202e\u2066\u200f"}`),
+			want: []byte("[INFO][12:00:00][.../a\\u202e.go:1]: x\\u2028y\\u2029z\\u202e\\u2066\\u200f"),
+		},
+		{
+			name: "Success: printable unicode is unchanged",
+			line: []byte(`{"time":"2025-09-09T12:00:00Z","level":"info","file":"/a.go","line":1,"msg":"héllo, 世界 ✓"}`),
+			want: []byte("[INFO][12:00:00][.../a.go:1]: héllo, 世界 ✓"),
+		},
+		{
 			name: "Success: extra fields are ignored",
 			line: []byte(`{"time":"2025-09-09T12:00:00Z","level":"warn","file":"/test.go","line":42,"msg":"warning","extra":"ignored","source":{"function":"test"}}`),
 			want: []byte("[WARN][12:00:00][.../test.go:42]: warning"),

@@ -54,6 +54,8 @@ import (
 	"strings"
 	"text/template"
 	"unicode"
+
+	"github.com/gostdlib/base/values/generators/internal/genfile"
 )
 
 var preamble = flag.Bool("p", false, "write a complete Go file (package clause and imports) into the current package as <name>.go; without it, only the type and methods are printed to stdout")
@@ -112,7 +114,7 @@ func main() {
 	}
 
 	out := strings.ToLower(cfg.name) + ".go"
-	if err := os.WriteFile(out, src, 0o644); err != nil {
+	if err := genfile.Write(out, src); err != nil {
 		log.Fatalf("writing output: %s", err)
 	}
 }

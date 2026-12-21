@@ -43,7 +43,8 @@ type structResetter interface {
 }
 
 // Validate tests a struct resets its fields according to the rules provided in the Fields argument.
-// This does not work if fields are an interface type. You must deal with that yourself and utilize Fields.Ignore.
+// This does not work if fields are an interface, struct or unsafe.Pointer type, which are left at their zero
+// value and so are not checked. You must deal with those yourself and utilize Fields.Ignore.
 func Validate[T structResetter](f Fields) error {
 	if err := f.validate(); err != nil {
 		return err
@@ -56,6 +57,7 @@ func Validate[T structResetter](f Fields) error {
 	typ := val.Type()
 
 	// Set non-zero values while skipping ignored fields
+	set := make([]reflect.Value, val.NumField())
 	for i := 0; i < val.NumField(); i++ {
 		field := typ.Field(i)
 
@@ -68,7 +70,8 @@ func Validate[T structResetter](f Fields) error {
 		if v, exists := f.HasValue[field.Name]; exists {
 			fieldValue.Set(reflect.ValueOf(v))
 		} else {
-			fieldValue.Set(reflect.ValueOf(getNonZeroValue(field.Type)))
+			set[i] = nonZeroValue(field.Type)
+			fieldValue.Set(set[i])
 		}
 	}
 
@@ -91,8 +94,7 @@ func Validate[T structResetter](f Fields) error {
 
 		// If the field is in Ignore list, it should retain the initial value
 		if slices.Contains(f.Ignore, field.Name) {
-			expectedValue := getNonZeroValue(field.Type)
-			if fieldValue.Interface() != expectedValue {
+			if !sameValue(fieldValue, set[i]) {
 				return fmt.Errorf("field %s should not have changed but was reset(%v)", field.Name, fieldValue.Interface())
 			}
 			continue
@@ -118,23 +120,57 @@ func Validate[T structResetter](f Fields) error {
 	return nil
 }
 
-func getNonZeroValue(t reflect.Type) any {
+// nonZeroValue returns a non-zero value of exactly type t, so named types (type State string) can be set.
+// Interface, struct and unsafe.Pointer kinds are returned as their zero value.
+func nonZeroValue(t reflect.Type) reflect.Value {
+	v := reflect.New(t).Elem()
 	switch t.Kind() {
-	case reflect.Int:
-		return 1
-	case reflect.String:
-		return "nonzero"
 	case reflect.Bool:
-		return true
+		v.SetBool(true)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		v.SetInt(1)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		v.SetUint(1)
+	case reflect.Float32, reflect.Float64:
+		v.SetFloat(1)
+	case reflect.Complex64, reflect.Complex128:
+		v.SetComplex(1)
+	case reflect.String:
+		v.SetString("nonzero")
 	case reflect.Slice:
-		return reflect.MakeSlice(t, 1, 1).Interface()
+		v.Set(reflect.MakeSlice(t, 1, 1))
 	case reflect.Map:
-		return reflect.MakeMap(t).Interface()
-	case reflect.Ptr:
-		return reflect.New(t.Elem()).Interface()
-	default:
-		return reflect.Zero(t).Interface()
+		v.Set(reflect.MakeMap(t))
+	case reflect.Pointer:
+		v.Set(reflect.New(t.Elem()))
+	case reflect.Chan:
+		v.Set(reflect.MakeChan(reflect.ChanOf(reflect.BothDir, t.Elem()), 0))
+	case reflect.Func:
+		v.Set(reflect.MakeFunc(t, func([]reflect.Value) []reflect.Value {
+			out := make([]reflect.Value, t.NumOut())
+			for i := range out {
+				out[i] = reflect.Zero(t.Out(i))
+			}
+			return out
+		}))
+	case reflect.Array:
+		if t.Len() > 0 {
+			v.Index(0).Set(nonZeroValue(t.Elem()))
+		}
 	}
+	return v
+}
+
+// sameValue reports if got is still the value that was set. Reference kinds are compared by identity because
+// DeepEqual treats any two non-nil funcs as unequal and two distinct pointers to equal values as equal.
+func sameValue(got, set reflect.Value) bool {
+	switch got.Kind() {
+	case reflect.Func, reflect.Chan, reflect.Map, reflect.Pointer, reflect.UnsafePointer:
+		return got.Pointer() == set.Pointer()
+	case reflect.Slice:
+		return got.Pointer() == set.Pointer() && got.Len() == set.Len()
+	}
+	return reflect.DeepEqual(got.Interface(), set.Interface())
 }
 
 func makeWritable(v reflect.Value) reflect.Value {

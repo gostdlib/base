@@ -129,6 +129,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gostdlib/base/values/generators/internal/genfile"
 	"golang.org/x/tools/go/packages"
 )
 
@@ -334,7 +335,7 @@ func main() {
 			// and the separate package of tests (package foo_test).
 			outputName = filepath.Join(dir, baseName(pkg, foundTypes[0]))
 		}
-		err := os.WriteFile(outputName, src, 0o644)
+		err := genfile.Write(outputName, src)
 		if err != nil {
 			log.Fatalf("writing output: %s", err)
 		}
@@ -999,13 +1000,14 @@ func (g *Generator) createIndexAndNameDecl(run []Value, typeName string, suffix 
 
 // declareNameVars declares the concatenated names string representing all the values in the runs.
 func (g *Generator) declareNameVars(runs [][]Value, typeName string, suffix string) {
-	g.Printf("const _%s_name%s = \"", typeName, suffix)
+	var b strings.Builder
 	for _, run := range runs {
 		for i := range run {
-			g.Printf("%s", run[i].name)
+			b.WriteString(run[i].name)
 		}
 	}
-	g.Printf("\"\n")
+	// %q, not raw "%s": a -linecomment name is arbitrary comment text and may hold quotes or backslashes.
+	g.Printf("const _%s_name%s = %q\n", typeName, suffix, b.String())
 }
 
 // buildOneRun generates the variables and String method for a single run of contiguous values.

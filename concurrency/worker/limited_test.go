@@ -2,10 +2,12 @@ package worker
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func TestRegressionLimitedCancelRelease(t *testing.T) {
@@ -326,4 +328,59 @@ func TestLimited(t *testing.T) {
 			t.Fatalf("TestLimited: all goroutines should have finished")
 		}
 	})
+}
+
+// TestRegressionLimitedSubmitNil verifies a Limited pool declines a nil func like an unlimited pool does,
+// instead of accepting it and crashing the runner goroutine with a nil func call.
+func TestRegressionLimitedSubmitNil(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	p, err := New(ctx, "")
+	if err != nil {
+		panic(err)
+	}
+	defer p.Close(ctx)
+
+	l := p.Limited(ctx, "", 1)
+	if l.Submit(ctx, nil) {
+		t.Fatalf("TestRegressionLimitedSubmitNil: Submit(nil) returned true, want false")
+	}
+
+	ran := make(chan struct{})
+	if !l.Submit(ctx, func() { close(ran) }) {
+		t.Fatalf("TestRegressionLimitedSubmitNil: Submit after a declined nil func returned false")
+	}
+	<-ran
+}
+
+// TestRegressionLimitedGoexitReleasesSlot verifies a job that exits via runtime.Goexit still releases its
+// Limited slot, otherwise the pool permanently loses capacity.
+func TestRegressionLimitedGoexitReleasesSlot(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	p, err := New(ctx, "")
+	if err != nil {
+		panic(err)
+	}
+	defer p.Close(ctx)
+
+	l := p.Limited(ctx, "", 1)
+	exited := make(chan struct{})
+	if !l.Submit(ctx, func() {
+		defer close(exited)
+		runtime.Goexit()
+	}) {
+		t.Fatalf("TestRegressionLimitedGoexitReleasesSlot: Submit returned false")
+	}
+	<-exited
+
+	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ran := make(chan struct{})
+	if !l.Submit(sctx, func() { close(ran) }) {
+		t.Fatalf("TestRegressionLimitedGoexitReleasesSlot: Submit after a Goexit job could not acquire the slot")
+	}
+	<-ran
 }

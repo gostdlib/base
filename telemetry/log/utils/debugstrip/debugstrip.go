@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 	"unsafe"
 
 	"github.com/go-json-experiment/json"
@@ -236,7 +237,44 @@ func reframe(ctx context.Context, line []byte) []byte {
 
 	// Reformatted line:
 	//[INFO][18:23:06][.../checker.go:110]: failed to read configuration file: Internal error occurred: test error
-	return strToBytes(fmt.Sprintf("[%s][%s][.../%s:%d]: %s", holder.level(), holder.hourMinuteSecond(), holder.shortFile(), holder.line(), holder.msg()))
+	return strToBytes(
+		fmt.Sprintf(
+			"[%s][%s][.../%s:%d]: %s",
+			sanitize(holder.level(), false),
+			holder.hourMinuteSecond(),
+			sanitize(holder.shortFile(), false),
+			holder.line(),
+			sanitize(holder.msg(), true),
+		),
+	)
+}
+
+// sanitize escapes the control characters that JSON decoding turned back into raw bytes, plus Unicode line separators
+// and bidirectional overrides, so a log field cannot inject terminal escape sequences, overwrite the line with a
+// carriage return or forge what looks like another log entry. If multiline is set, tabs and newlines are kept so
+// messages such as stack traces stay readable, but every continuation line is indented so it cannot pass for an entry.
+func sanitize(s string, multiline bool) string {
+	escape := func(r rune) bool {
+		if multiline && (r == '\n' || r == '\t') {
+			return false
+		}
+		return unicode.IsControl(r) || unicode.In(r, unicode.Bidi_Control, unicode.Zl, unicode.Zp)
+	}
+	if !strings.ContainsFunc(s, escape) && !(multiline && strings.Contains(s, "\n")) {
+		return s
+	}
+	b := strings.Builder{}
+	for _, r := range s {
+		switch {
+		case escape(r):
+			fmt.Fprintf(&b, `\u%04x`, r)
+		case r == '\n':
+			b.WriteString("\n\t")
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func strToBytes(s string) []byte {

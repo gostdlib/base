@@ -15,7 +15,7 @@ If the directory is already inside a Go module, genproject then runs the finishi
 
 ```sh
 go get -tool github.com/gostdlib/base/values/generators/stringer
-go generate ./...
+go generate ./errors
 go mod tidy
 ```
 

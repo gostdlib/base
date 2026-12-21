@@ -6,7 +6,7 @@ import (
 	"strconv"
 )
 
-// ImPair[T any, X any] is an immutable version of Pair[T any, X any].
+// ImPair[T, X] is an immutable version of Pair[T, X].
 // Pair has multiple type parameters and a value-receiver method exercising the *ast.IndexListExpr receiver form.
 type ImPair[T any, X any] struct {
 	a T

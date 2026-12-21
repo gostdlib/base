@@ -7,6 +7,8 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 func TestInit(t *testing.T) {
@@ -85,45 +87,34 @@ func TestIsK8(t *testing.T) {
 	}
 }
 
-func TestDetectKindFromNodes(t *testing.T) {
+func TestKindFromLister(t *testing.T) {
+	node := func(name string, kind bool) *v1.Node {
+		n := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		if kind {
+			n.Labels = map[string]string{"kind.x-k8s.io/cluster": "kind"}
+		}
+		return n
+	}
+
 	tests := []struct {
 		name  string
-		nodes *v1.NodeList
+		nodes []runtime.Object
 		want  bool
 	}{
-		{
-			name: "nil nodes",
-		},
-		{
-			name:  "empty nodes",
-			nodes: &v1.NodeList{},
-		},
-		{
-			name: "has kind label",
-			nodes: &v1.NodeList{
-				Items: []v1.Node{
-					{
-						ObjectMeta: metav1.ObjectMeta{
-							Labels: map[string]string{},
-						},
-					},
-					{
-						ObjectMeta: metav1.ObjectMeta{
-							Labels: map[string]string{
-								"kind.x-k8s.io/cluster": "world",
-							},
-						},
-					},
-				},
-			},
-			want: true,
-		},
+		{name: "no nodes"},
+		{name: "no kind labels", nodes: []runtime.Object{node("a", false), node("b", false)}},
+		{name: "one of many nodes labeled", nodes: []runtime.Object{node("a", false), node("b", true), node("c", false)}},
+		{name: "all nodes labeled", nodes: []runtime.Object{node("a", true), node("b", true)}, want: true},
 	}
 
 	for _, test := range tests {
-		got := is{}.detectKindFromNodes(test.nodes)
+		lister := fake.NewClientset(test.nodes...).CoreV1().Nodes()
+		got, err := is{}.kindFromLister(context.Background(), lister)
+		if err != nil {
+			t.Fatalf("TestKindFromLister(%s): unexpected error: %v", test.name, err)
+		}
 		if got != test.want {
-			t.Errorf("TestDetectKindFromNodes(%s): got %t, want %t", test.name, got, test.want)
+			t.Errorf("TestKindFromLister(%s): got %t, want %t", test.name, got, test.want)
 		}
 	}
 }

@@ -153,8 +153,14 @@ Example: Create a custom policy:
 
 Example: Retry a call that fails, but honor the service's retry timer:
 
-	...
-	err := exponential.Retry(ctx, func(ctx context.Context, r Record) error {
+	// The delay comes from the remote service, so bound it. Without MaxRetryAfter() a server can delay
+	// the next attempt for as long as the Context allows, regardless of Policy.MaxInterval. With a
+	// Context deadline, a delay past the deadline ends the retries immediately.
+	boff := exponential.Must(exponential.New(exponential.WithErrTransformer(exponential.MaxRetryAfter(5*time.Minute))))
+
+	ctx, cancel := context.WithTimeout(parentCtx, 10*time.Minute)
+
+	err := boff.Retry(ctx, func(ctx context.Context, r Record) error {
 		resp, err := client.Call(ctx, req)
 		if err != nil {
 			// extractRetry is a function that extracts the retry time from the error the server sends.
@@ -165,6 +171,7 @@ Example: Retry a call that fails, but honor the service's retry timer:
 		}
 		return nil
 	})
+	cancel()
 
 Example: Test a function without any delay that eventually succeeds
 

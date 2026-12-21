@@ -2,7 +2,9 @@ package weak
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -1924,5 +1926,414 @@ func TestPrunesMigratedExpireNode(t *testing.T) {
 		if !collected {
 			t.Errorf("TestPrunesMigratedExpireNode(%s): v1 never collected; the migrated node still pins it in the expireAfter tree", test.name)
 		}
+	}
+}
+
+// TestCallbackPanicDoesNotWedge verifies that a panic in caller code run under the cache's locks (a Setter, Deleter or
+// WithDeDupe comparator runs under ttlLock, a shard lock and the dedup tree lock) does not leave those locks held once
+// the panic is recovered, as net/http does.
+func TestCallbackPanicDoesNotWedge(t *testing.T) {
+	// armed makes the next callback below to run panic, once.
+	var armed atomic.Bool
+	trip := func() {
+		if armed.CompareAndSwap(true, false) {
+			panic("callback panic")
+		}
+	}
+	setter := Setter[string, testValue](func(ctx context.Context, k string, v *testValue) error { trip(); return nil })
+	deleter := Deleter[string](func(ctx context.Context, k string) error { trip(); return nil })
+	less := func(a, b weak.Pointer[testValue]) bool { trip(); return dedupLess(a, b) }
+	filler := func(ctx context.Context, k string) (*testValue, bool, error) { return &testValue{data: k}, true, nil }
+
+	type cache = *Cache[string, testValue]
+	set := func(ctx context.Context, c cache, k string) { c.Set(ctx, k, &testValue{data: k}) }
+	other := &testValue{data: "other"}
+	setOther := func(ctx context.Context, c cache) { c.Set(ctx, "other", other) }
+	key := &testValue{data: "key"}
+	setKey := func(ctx context.Context, c cache) { c.Set(ctx, "key", key) }
+	tests := []struct {
+		name string
+		opts []Option
+		// setup runs before the callbacks are armed.
+		setup func(ctx context.Context, c cache)
+		// trigger must run an armed callback under the cache's locks.
+		trigger func(ctx context.Context, c cache)
+	}{
+		{
+			name:    "Deleter in Del",
+			opts:    []Option{WithDeleter(deleter)},
+			trigger: func(ctx context.Context, c cache) { c.Del(ctx, "key") },
+		},
+		{
+			name:    "Deleter in Del with TTL",
+			opts:    []Option{WithTTL(time.Hour, 0, time.Hour), WithDeleter(deleter)},
+			trigger: func(ctx context.Context, c cache) { c.Del(ctx, "key") },
+		},
+		{
+			name:    "Setter in Set",
+			opts:    []Option{WithSetter(setter)},
+			trigger: func(ctx context.Context, c cache) { set(ctx, c, "key") },
+		},
+		{
+			name:    "Setter in Set with TTL",
+			opts:    []Option{WithTTL(time.Hour, 0, time.Hour), WithSetter(setter)},
+			trigger: func(ctx context.Context, c cache) { set(ctx, c, "key") },
+		},
+		{
+			name:    "comparator in Set",
+			opts:    []Option{WithDeDupe(less)},
+			setup:   setOther,
+			trigger: func(ctx context.Context, c cache) { set(ctx, c, "key") },
+		},
+		{
+			name: "comparator in Del",
+			opts: []Option{WithDeDupe(less)},
+			setup: func(ctx context.Context, c cache) {
+				setOther(ctx, c)
+				setKey(ctx, c)
+			},
+			trigger: func(ctx context.Context, c cache) { c.Del(ctx, "key") },
+		},
+		{
+			name:    "comparator in fill with TTL and single flight",
+			opts:    []Option{WithTTL(time.Hour, 0, time.Hour), WithDeDupe(less), WithFiller(filler), WithSingleFlight()},
+			setup:   setOther,
+			trigger: func(ctx context.Context, c cache) { c.Get(ctx, "key") },
+		},
+		{
+			name:  "Deleter in maxTTL eviction",
+			opts:  []Option{WithTTL(time.Hour, 2*time.Hour, time.Hour), WithDeleter(deleter)},
+			setup: setKey,
+			trigger: func(ctx context.Context, c cache) {
+				c.expireLocked(ctx, time.Now().Add(3*time.Hour), nil, nil)
+			},
+		},
+	}
+
+	for _, test := range tests {
+		ctx := t.Context()
+		c, err := New[string, testValue](ctx, "test", test.opts...)
+		if err != nil {
+			t.Fatalf("TestCallbackPanicDoesNotWedge(%s): failed to create cache: %v", test.name, err)
+		}
+		if test.setup != nil {
+			test.setup(ctx, c)
+		}
+		armed.Store(true)
+		panicked := func() (panicked bool) {
+			defer func() { panicked = recover() != nil }()
+			test.trigger(ctx, c)
+			return false
+		}()
+		if !panicked {
+			t.Errorf("TestCallbackPanicDoesNotWedge(%s): got no panic, want the armed callback's panic", test.name)
+			continue
+		}
+
+		// Each of these takes ttlLock (with TTL), the key's shard lock and, under WithDeDupe, the tree lock.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			set(ctx, c, "key")
+			c.Get(ctx, "key")
+			c.Del(ctx, "key")
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("TestCallbackPanicDoesNotWedge(%s): cache blocked after a recovered panic; a lock leaked", test.name)
+		}
+	}
+	runtime.KeepAlive(other)
+	runtime.KeepAlive(key)
+}
+
+// keyOps runs Set, Get and Del of k on a new cache and returns each op's error and the cache's Len afterwards.
+func keyOps[K comparable](ctx context.Context, k K, opts ...Option) (map[string]error, int, error) {
+	c, err := New[K, testValue](ctx, "test", opts...)
+	if err != nil {
+		return nil, 0, err
+	}
+	errs := map[string]error{}
+	_, _, errs["Set"] = c.Set(ctx, k, &testValue{})
+	_, _, errs["Get"] = c.Get(ctx, k)
+	_, _, errs["Del"] = c.Del(ctx, k)
+	return errs, c.Len(), nil
+}
+
+// TestInvalidKey verifies that keys which never equal themselves (NaN, directly or nested) or which hold an
+// uncomparable dynamic type are rejected instead of being stored where they can never be found, deleted or expired.
+func TestInvalidKey(t *testing.T) {
+	type point struct{ Lat, Lng float64 }
+	type wrapper struct{ V any }
+	nan := math.NaN()
+	ttl := WithTTL(time.Second, time.Minute, time.Second)
+
+	tests := []struct {
+		name    string
+		ops     func(ctx context.Context) (map[string]error, int, error)
+		wantErr error
+	}{
+		{
+			name: "NaN float64",
+			ops: func(ctx context.Context) (map[string]error, int, error) {
+				return keyOps(ctx, nan, ttl, WithSingleFlight())
+			},
+			wantErr: ErrInvalidKey,
+		},
+		{
+			name:    "NaN float32",
+			ops:     func(ctx context.Context) (map[string]error, int, error) { return keyOps(ctx, float32(nan)) },
+			wantErr: ErrInvalidKey,
+		},
+		{
+			name:    "NaN complex128",
+			ops:     func(ctx context.Context) (map[string]error, int, error) { return keyOps(ctx, complex(0, nan)) },
+			wantErr: ErrInvalidKey,
+		},
+		{
+			name:    "struct holding NaN",
+			ops:     func(ctx context.Context) (map[string]error, int, error) { return keyOps(ctx, point{Lat: nan}) },
+			wantErr: ErrInvalidKey,
+		},
+		{
+			name:    "array holding NaN",
+			ops:     func(ctx context.Context) (map[string]error, int, error) { return keyOps(ctx, [2]float64{1, nan}) },
+			wantErr: ErrInvalidKey,
+		},
+		{
+			name: "interface holding NaN",
+			ops: func(ctx context.Context) (map[string]error, int, error) {
+				return keyOps[any](ctx, point{Lng: nan}, ttl)
+			},
+			wantErr: ErrInvalidKey,
+		},
+		{
+			name: "interface holding uncomparable type",
+			ops: func(ctx context.Context) (map[string]error, int, error) {
+				return keyOps[any](ctx, []int{1}, ttl)
+			},
+			wantErr: ErrInvalidKey,
+		},
+		{
+			name: "struct holding interface holding uncomparable type",
+			ops: func(ctx context.Context) (map[string]error, int, error) {
+				return keyOps(ctx, wrapper{V: map[int]int{}})
+			},
+			wantErr: ErrInvalidKey,
+		},
+		{
+			name: "float64",
+			ops: func(ctx context.Context) (map[string]error, int, error) {
+				return keyOps(ctx, 1.5, ttl, WithSingleFlight())
+			},
+		},
+		{
+			name: "struct holding floats",
+			ops:  func(ctx context.Context) (map[string]error, int, error) { return keyOps(ctx, point{Lat: 1, Lng: 2}) },
+		},
+		{
+			name: "interface holding comparable type",
+			ops:  func(ctx context.Context) (map[string]error, int, error) { return keyOps[any](ctx, "k", ttl) },
+		},
+	}
+
+	for _, test := range tests {
+		errs, n, err := test.ops(t.Context())
+		if err != nil {
+			t.Fatalf("TestInvalidKey(%s): failed to create cache: %v", test.name, err)
+		}
+		for _, op := range []string{"Set", "Get", "Del"} {
+			if !errors.Is(errs[op], test.wantErr) {
+				t.Errorf("TestInvalidKey(%s): %s: got err %v, want %v", test.name, op, errs[op], test.wantErr)
+			}
+		}
+		if n != 0 {
+			t.Errorf("TestInvalidKey(%s): Len after Set and Del: got %d, want 0", test.name, n)
+		}
+	}
+}
+
+// TestFillRacingDelNotCached verifies that a filler that read durable storage before a concurrent Del does not cache
+// the deleted record afterwards, where every later Get would be served it.
+func TestFillRacingDelNotCached(t *testing.T) {
+	tests := []struct {
+		name string
+		// withDeleter has the cache delete the durable record; otherwise the caller deletes it and then calls Del.
+		withDeleter bool
+		opts        []Option
+	}{
+		{name: "Deleter, no TTL", withDeleter: true},
+		{name: "caller deletes, no TTL"},
+		{name: "Deleter, TTL", withDeleter: true, opts: []Option{WithTTL(time.Minute, 0, time.Minute)}},
+		{
+			name: "caller deletes, TTL and single flight",
+			opts: []Option{WithTTL(time.Minute, 0, time.Minute), WithSingleFlight()},
+		},
+	}
+
+	for _, test := range tests {
+		ctx := t.Context()
+		var mu sync.Mutex
+		durable := map[string]*testValue{"key": {data: "revoked", num: 1}}
+		deleteDurable := func(ctx context.Context, k string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			delete(durable, k)
+			return nil
+		}
+		read, proceed := make(chan struct{}), make(chan struct{})
+		var first atomic.Bool
+		first.Store(true)
+		filler := func(ctx context.Context, k string) (*testValue, bool, error) {
+			mu.Lock()
+			v, ok := durable[k]
+			mu.Unlock()
+			if first.CompareAndSwap(true, false) {
+				close(read)
+				<-proceed
+			}
+			return v, ok, nil
+		}
+		opts := append([]Option{WithFiller(filler)}, test.opts...)
+		if test.withDeleter {
+			opts = append(opts, WithDeleter(Deleter[string](deleteDurable)))
+		}
+		cache, err := New[string, testValue](ctx, "test", opts...)
+		if err != nil {
+			t.Fatalf("TestFillRacingDelNotCached(%s): failed to create cache: %v", test.name, err)
+		}
+
+		type result struct {
+			v   *testValue
+			ok  bool
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			v, ok, err := cache.Get(ctx, "key")
+			done <- result{v, ok, err}
+		}()
+		<-read
+		if !test.withDeleter {
+			deleteDurable(ctx, "key")
+		}
+		if _, _, err := cache.Del(ctx, "key"); err != nil {
+			t.Fatalf("TestFillRacingDelNotCached(%s): Del: %v", test.name, err)
+		}
+		// A Get that starts after Del returns, while the racing fill is still in flight, must not be served its result
+		// (under WithSingleFlight it must not join that fill).
+		late := make(chan bool, 1)
+		go func() {
+			_, ok, _ := cache.Get(ctx, "key")
+			late <- ok
+		}()
+		time.Sleep(50 * time.Millisecond)
+		close(proceed)
+		if <-late {
+			t.Errorf("TestFillRacingDelNotCached(%s): Get started after Del was served the racing fill's value", test.name)
+		}
+		// The racing Get began before the Del, so returning the record it loaded is fine, but it must not be cached.
+		inflight := <-done
+		if inflight.err != nil || !inflight.ok {
+			t.Fatalf("TestFillRacingDelNotCached(%s): racing Get: got ok %v, err %v, want the loaded value",
+				test.name, inflight.ok, inflight.err)
+		}
+		if got, ok, err := cache.Get(ctx, "key"); ok || err != nil {
+			t.Errorf("TestFillRacingDelNotCached(%s): Get after Del: got %+v, %v, %v, want a miss", test.name, got, ok, err)
+		}
+		runtime.KeepAlive(inflight.v)
+	}
+}
+
+// TestMaxTTLDoesNotPinPastTTL verifies that once an entry's ttl hold expires the cache stops holding the value strongly,
+// even though its maxTTL eviction is still scheduled, so an unreferenced value is reclaimed after ttl, not maxTTL.
+func TestMaxTTLDoesNotPinPastTTL(t *testing.T) {
+	ctx := t.Context()
+	cache, err := New[string, testValue](ctx, "test", WithTTL(1*time.Second, time.Hour, 1*time.Second))
+	if err != nil {
+		t.Fatalf("TestMaxTTLDoesNotPinPastTTL: failed to create cache: %v", err)
+	}
+	v := &testValue{data: "v"}
+	wp := weak.Make(v)
+	if _, _, err := cache.Set(ctx, "key", v); err != nil {
+		t.Fatalf("TestMaxTTLDoesNotPinPastTTL: Set: %v", err)
+	}
+	v = nil
+	// Wait past the hold so the entry migrates from the ttlMap into the maxTTL schedule.
+	time.Sleep(2500 * time.Millisecond)
+	if !gcUntilFor(5*time.Second, func() bool { return wp.Value() == nil }) {
+		t.Errorf("TestMaxTTLDoesNotPinPastTTL: value never collected; the maxTTL schedule pins it until maxTTL")
+	}
+}
+
+// TestTTLStopsWithConstructorContext verifies that once the context passed to New is done, and with it the cleanup that
+// releases strong holds, the cache drops its holds and stops adding new ones instead of pinning every value forever.
+func TestTTLStopsWithConstructorContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cache, err := New[string, testValue](ctx, "test", WithTTL(time.Hour, 2*time.Hour, time.Second))
+	if err != nil {
+		t.Fatalf("TestTTLStopsWithConstructorContext: failed to create cache: %v", err)
+	}
+	before := &testValue{data: "before"}
+	wpBefore := weak.Make(before)
+	if _, _, err := cache.Set(t.Context(), "before", before); err != nil {
+		t.Fatalf("TestTTLStopsWithConstructorContext: Set(before): %v", err)
+	}
+	cancel()
+	after := &testValue{data: "after"}
+	wpAfter := weak.Make(after)
+	if _, _, err := cache.Set(t.Context(), "after", after); err != nil {
+		t.Fatalf("TestTTLStopsWithConstructorContext: Set(after): %v", err)
+	}
+	before, after = nil, nil
+
+	if !gcUntilFor(5*time.Second, func() bool { return wpBefore.Value() == nil && wpAfter.Value() == nil }) {
+		t.Errorf("TestTTLStopsWithConstructorContext: values never collected; holds outlived the cleanup releasing them")
+	}
+}
+
+// TestSingleFlightLeaderCancelDoesNotFailFollowers verifies that under WithSingleFlight the Get that starts a shared
+// fill canceling its context does not fail the other Gets waiting on that fill.
+func TestSingleFlightLeaderCancelDoesNotFailFollowers(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	filler := func(ctx context.Context, k string) (*testValue, bool, error) {
+		once.Do(func() { close(entered) })
+		select {
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		case <-release:
+			return &testValue{data: k}, true, nil
+		}
+	}
+	cache, err := New[string, testValue](t.Context(), "test", WithFiller(filler), WithSingleFlight())
+	if err != nil {
+		t.Fatalf("TestSingleFlightLeaderCancelDoesNotFailFollowers: failed to create cache: %v", err)
+	}
+
+	leaderCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go cache.Get(leaderCtx, "key")
+	<-entered
+
+	type result struct {
+		v   *testValue
+		err error
+	}
+	follower := make(chan result, 1)
+	go func() {
+		v, _, err := cache.Get(t.Context(), "key")
+		follower <- result{v, err}
+	}()
+	// Give the follower time to join the leader's flight, then cancel the leader before the fill completes.
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+
+	got := <-follower
+	if got.err != nil || got.v == nil {
+		t.Errorf("TestSingleFlightLeaderCancelDoesNotFailFollowers: got %+v, %v, want the filled value", got.v, got.err)
 	}
 }

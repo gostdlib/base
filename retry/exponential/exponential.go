@@ -1,6 +1,11 @@
 package exponential
 
 import (
+	"errors"
+	"fmt"
+	"math"
+	"time"
+
 	"github.com/Azure/retry/exponential"
 )
 
@@ -14,8 +19,31 @@ type Backoff = exponential.Backoff
 type Option = exponential.Option
 
 // WithPolicy sets the backoff policy to use. If not specified, then DefaultPolicy is used.
+// In addition to the checks done by New(), this rejects a Policy whose Multiplier or RandomizationFactor
+// is NaN or infinite, or whose MaxInterval * Multiplier overflows a time.Duration. Such a Policy
+// would otherwise produce zero or negative intervals and retry in a tight loop.
 func WithPolicy(policy Policy) Option {
-	return exponential.WithPolicy(policy)
+	return func(b *Backoff) error {
+		if err := checkPolicyFloats(policy); err != nil {
+			return err
+		}
+		return exponential.WithPolicy(policy)(b)
+	}
+}
+
+// checkPolicyFloats validates the float math in a Policy that the upstream validation does not.
+// Range errors (Multiplier <= 1, RandomizationFactor outside [0, 1], ...) are left to New().
+func checkPolicyFloats(p Policy) error {
+	if math.IsNaN(p.Multiplier) || math.IsInf(p.Multiplier, 0) {
+		return errors.New("Policy.Multiplier must be a finite number")
+	}
+	if math.IsNaN(p.RandomizationFactor) || math.IsInf(p.RandomizationFactor, 0) {
+		return errors.New("Policy.RandomizationFactor must be a finite number")
+	}
+	if float64(p.MaxInterval)*p.Multiplier >= math.MaxInt64 {
+		return errors.New("Policy.MaxInterval * Policy.Multiplier overflows time.Duration")
+	}
+	return nil
 }
 
 // and is not used at this time.
@@ -40,6 +68,27 @@ type ErrTransformer = exponential.ErrTransformer
 // only the final transformers are used (aka don't do that).
 func WithErrTransformer(transformers ...ErrTransformer) Option {
 	return exponential.WithErrTransformer(transformers...)
+}
+
+// MaxRetryAfter returns an ErrTransformer that bounds how long a server can delay a retry with ErrRetryAfter.
+// A server-provided delay is otherwise honored for as long as the Context allows, ignoring Policy.MaxInterval.
+// If an ErrRetryAfter in the error asks for a delay longer than limit, retries stop and the error is returned
+// wrapped with ErrPermanent. Shorter delays are honored as usual. Use this whenever the delay comes from
+// a remote service you do not fully trust, such as a Retry-After header or a gRPC RetryInfo.
+func MaxRetryAfter(limit time.Duration) ErrTransformer {
+	return func(err error) error {
+		// This walks the error chain the same way Backoff does when looking for the longest delay.
+		for e := err; e != nil; e = errors.Unwrap(e) {
+			var ra ErrRetryAfter
+			if !errors.As(e, &ra) {
+				break
+			}
+			if d := time.Until(ra.Time); d > limit {
+				return fmt.Errorf("server requested a retry delay of %v which exceeds the maximum of %v: %w: %w", d, limit, err, ErrPermanent)
+			}
+		}
+		return err
+	}
 }
 
 // New creates a new Backoff instance with the given options.

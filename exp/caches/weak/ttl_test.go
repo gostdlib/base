@@ -4,12 +4,17 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gostdlib/base/concurrency/background"
 	"github.com/gostdlib/base/concurrency/sync"
+	basectx "github.com/gostdlib/base/context"
 	"github.com/kylelemons/godebug/pretty"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 )
 
 func TestWithTTL(t *testing.T) {
@@ -429,6 +434,191 @@ func TestTTLContextCancellation(t *testing.T) {
 	}
 }
 
+func TestTTLDaemonLifecycle(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	caches := make([]*Cache[string, testValue], 2)
+	for i := range caches {
+		var err error
+		caches[i], err = New[string, testValue](ctx, t.Name(), WithTTL(time.Second, 0, time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitCtx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	var tasks []*background.Task
+	for name, task := range basectx.Tasks(ctx).All() {
+		if name == "weak cache "+t.Name()+" ttlExpire" {
+			tasks = append(tasks, task)
+			defer task.Stop(waitCtx)
+		}
+	}
+	if len(tasks) != len(caches) {
+		t.Fatalf("registered cleanup tasks = %d, want %d", len(tasks), len(caches))
+	}
+	cancel()
+	for _, task := range tasks {
+		for task.Status().State != background.Done {
+			select {
+			case <-waitCtx.Done():
+				t.Fatalf("cleanup did not finish on constructor cancellation: %+v", task.Status())
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}
+	if _, err := New[string, testValue](ctx, t.Name(), WithTTL(time.Second, 0, time.Second)); err == nil {
+		t.Fatal("created a cleanup task with an already-canceled context")
+	}
+	runtime.KeepAlive(caches)
+}
+
+// blockingMeterProvider blocks the first daemon invocation of a background.Tasks built from it: deriving the daemon
+// Sub pool asks for the "background-daemon" meter, which waits for release. That holds the invocation before pool
+// admission, so a test can end the task while its handler has not run.
+type blockingMeterProvider struct {
+	noop.MeterProvider
+	enter   func()
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newBlockingMeterProvider() *blockingMeterProvider {
+	p := &blockingMeterProvider{entered: make(chan struct{}), release: make(chan struct{})}
+	p.enter = sync.OnceFunc(func() { close(p.entered) })
+	return p
+}
+
+func (p *blockingMeterProvider) Meter(name string, opts ...metric.MeterOption) metric.Meter {
+	if strings.HasSuffix(name, "/background-daemon") {
+		p.enter()
+		<-p.release
+	}
+	return p.MeterProvider.Meter(name, opts...)
+}
+
+func TestTTLTeardownOnCleanupExit(t *testing.T) {
+	tests := []struct {
+		name string
+		// end ends the cleanup task while its first invocation waits for admission. It may only cancel: the task cannot
+		// exit until the invocation is released.
+		end       func(t *testing.T, cancel context.CancelFunc, m *background.Tasks, task *background.Task)
+		wantState background.State
+		wantRuns  uint64
+	}{
+		{
+			name: "Success: Task.Stop before the handler runs releases the holds",
+			end: func(t *testing.T, _ context.CancelFunc, _ *background.Tasks, task *background.Task) {
+				if err := task.Stop(canceledContext(t)); err == nil {
+					t.Fatal("Stop returned before the blocked invocation was released")
+				}
+			},
+			wantState: background.Stopped,
+		},
+		{
+			name: "Success: Tasks.Close before the handler runs releases the holds",
+			end: func(t *testing.T, _ context.CancelFunc, m *background.Tasks, _ *background.Task) {
+				if err := m.Close(canceledContext(t)); err == nil {
+					t.Fatal("Close returned before the blocked invocation was released")
+				}
+			},
+			wantState: background.Stopped,
+		},
+		{
+			name:      "Success: canceling the constructor context releases the holds",
+			end:       func(_ *testing.T, cancel context.CancelFunc, _ *background.Tasks, _ *background.Task) { cancel() },
+			wantState: background.Done,
+			wantRuns:  1,
+		},
+	}
+
+	prev := background.Default()
+	t.Cleanup(func() { background.Set(prev) })
+	for _, test := range tests {
+		waitCtx, stopWait := context.WithTimeout(t.Context(), 5*time.Second)
+		mp := newBlockingMeterProvider()
+		m := background.New(basectx.SetMeterProvider(waitCtx, mp))
+		background.Set(m) // New resolves its cleanup task's manager through the context, which falls back to Default.
+		ctx, cancel := context.WithCancel(t.Context())
+
+		cache, err := New[string, testValue](ctx, t.Name(), WithTTL(time.Hour, 0, time.Hour))
+		if err != nil {
+			t.Fatalf("TestTTLTeardownOnCleanupExit(%s): %v", test.name, err)
+		}
+		var task *background.Task
+		for _, registered := range m.All() {
+			task = registered
+		}
+		if task == nil {
+			t.Fatalf("TestTTLTeardownOnCleanupExit(%s): no cleanup task registered", test.name)
+		}
+		select {
+		case <-mp.entered:
+		case <-waitCtx.Done():
+			t.Fatalf("TestTTLTeardownOnCleanupExit(%s): cleanup task never asked for its pool", test.name)
+		}
+
+		// Holds recorded before the handler starts are kept until the task exits.
+		val := &testValue{data: "held", num: 1}
+		if _, _, err := cache.Set(ctx, "key", val); err != nil {
+			t.Fatalf("TestTTLTeardownOnCleanupExit(%s): %v", test.name, err)
+		}
+		if holds, stopped := ttlState(cache); holds != 1 || stopped {
+			t.Fatalf("TestTTLTeardownOnCleanupExit(%s): before the task ends: %d holds, stopped %t, want 1 hold, not stopped", test.name, holds, stopped)
+		}
+
+		test.end(t, cancel, m, task)
+		close(mp.release)
+		// Wait for the final state before Stop, which would otherwise race a handler still to be admitted.
+		for s := task.Status().State; s != background.Done && s != background.Stopped && s != background.Failed; s = task.Status().State {
+			select {
+			case <-waitCtx.Done():
+				t.Fatalf("TestTTLTeardownOnCleanupExit(%s): cleanup task did not end: %+v", test.name, task.Status())
+			case <-time.After(time.Millisecond):
+			}
+		}
+		if err := task.Stop(waitCtx); err != nil { // The task has ended; Stop waits for its exit.
+			t.Fatalf("TestTTLTeardownOnCleanupExit(%s): %v", test.name, err)
+		}
+		if s := task.Status(); s.State != test.wantState || s.Runs != test.wantRuns {
+			t.Errorf("TestTTLTeardownOnCleanupExit(%s): status %v after %d runs, want %v after %d", test.name, s.State, s.Runs, test.wantState, test.wantRuns)
+		}
+		if holds, stopped := ttlState(cache); holds != 0 || !stopped {
+			t.Errorf("TestTTLTeardownOnCleanupExit(%s): after the task exited: %d holds, stopped %t, want 0 holds, stopped", test.name, holds, stopped)
+		}
+		if _, _, err := cache.Set(t.Context(), "other", val); err != nil {
+			t.Fatalf("TestTTLTeardownOnCleanupExit(%s): %v", test.name, err)
+		}
+		if holds, _ := ttlState(cache); holds != 0 {
+			t.Errorf("TestTTLTeardownOnCleanupExit(%s): Set after teardown recorded %d holds, want 0", test.name, holds)
+		}
+		cache.stopTTL() // Teardown already ran; a second call must change nothing.
+		if holds, stopped := ttlState(cache); holds != 0 || !stopped {
+			t.Errorf("TestTTLTeardownOnCleanupExit(%s): after a second teardown: %d holds, stopped %t", test.name, holds, stopped)
+		}
+
+		if err := m.Close(waitCtx); err != nil {
+			t.Fatalf("TestTTLTeardownOnCleanupExit(%s): %v", test.name, err)
+		}
+		cancel()
+		stopWait()
+		runtime.KeepAlive(val)
+	}
+}
+
+func canceledContext(t *testing.T) context.Context {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	return ctx
+}
+
+// ttlState returns the number of strong holds and whether TTL tracking has stopped.
+func ttlState[K comparable, V any](c *Cache[K, V]) (holds int, stopped bool) {
+	c.ttlLock.Lock()
+	defer c.ttlLock.Unlock()
+	return c.ttlMap.Len(), c.ttlStopped
+}
+
 // MaxTTL Tests
 
 // TestFillerDelNoStaleHold hammers concurrent filler Gets and Dels on a single key while a monitor goroutine samples,
@@ -758,6 +948,8 @@ func TestMaxTTLWithTTLInteraction(t *testing.T) {
 		if !ok {
 			t.Errorf("TestMaxTTLWithTTLInteraction(%s): value not found after ttl but before maxTTL", test.name)
 		}
+		// The cache no longer holds val strongly past ttl, so keep it alive for the Get above.
+		runtime.KeepAlive(val)
 
 		// After maxTTL, value should be deleted
 		time.Sleep(5*time.Second - 2500*time.Millisecond + 1*time.Second + 500*time.Millisecond)

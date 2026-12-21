@@ -261,14 +261,10 @@ func New(ctx context.Context, name string, options ...Option) (*Pool, error) {
 	// bug that is impossible to track down.
 	queue := make(chan runArgs) // If you put a buffer here, I'll be the girl with the hair in The Ring and you have 7 days before I get you
 
-	var mp metric.MeterProvider
-	var meter metric.Meter
 	var pm *poolMetrics
 	if name != "" {
-		mp = internalCtx.MeterProvider(ctx)
 		name = metrics.MeterName(2) + "/" + name
-		meter = mp.Meter(name)
-		pm = newPoolMetrics(meter)
+		pm = newPoolMetrics(internalCtx.MeterProvider(ctx), name)
 	}
 
 	p := &Pool{
@@ -302,6 +298,10 @@ func New(ctx context.Context, name string, options ...Option) (*Pool, error) {
 // never finishes. If ctx is cancelled, Close will return immediately with the results of context.Cause(ctx).
 // Closing a Sub pool will not have any effect on the parent.
 func (p *Pool) Close(ctx context.Context) error {
+	if p.metrics != nil {
+		// Stop waiting for a meter provider so a pool closed before one is installed is not retained.
+		p.metrics.group.Close()
+	}
 	done := make(chan struct{})
 
 	go func() {
@@ -371,8 +371,11 @@ func (p *Pool) Limit() int {
 // function is enqueued, the function will not be executed. Once enqueued, the function
 // will run regardless of context cancellation; it is the responsibility of the function
 // to check the context and return if it is canceled. Submit returns true if the function was
-// accepted to run and false if it was declined (the context was canceled before enqueue).
+// accepted to run and false if it was declined (f is nil or the context was canceled before enqueue).
 func (p *Pool) Submit(ctx context.Context, f func()) bool {
+	if f == nil {
+		return false
+	}
 	if len(p.limits) > 0 {
 		return p.limitedSubmit(ctx, f)
 	}
@@ -419,8 +422,8 @@ func (p *Pool) limitedSubmit(ctx context.Context, f func()) bool {
 	// Reaching here means we hold a token in every p.limits semaphore, so releaseAll releases exactly what
 	// we hold. This avoids allocating a per-Submit slice and closure to track the acquired set.
 	wrap := func() {
+		defer p.releaseAll()
 		f()
-		p.releaseAll()
 	}
 	if !p.submit(ctx, wrap) {
 		p.releaseAll() // Release the tokens since wrap() will never run.
@@ -503,7 +506,7 @@ func (p *Pool) submit(ctx context.Context, f func()) bool {
 
 	now := time.Now()
 
-	args := p.newRunArgs(f)
+	args := p.newRunArgs(ctx, f)
 
 	p.wg.Add(1)
 	select {
@@ -601,16 +604,13 @@ func (p *Pool) PriorityQueue(maxSize int) *Queue {
 }
 
 // Sub is used to create a new Pool that is backed by the current pool. This allows having
-// shared pools that record different metrics. A sub pool cannot use more goroutines than
-// the parent pool.
+// shared pools that record different metrics. Running jobs are counted against the submitting pool;
+// worker creation and lifetime are counted against the pool that spawned the worker.
+// A sub pool cannot use more goroutines than the parent pool.
 func (p *Pool) Sub(ctx context.Context, name string) *Pool {
-	var mp metric.MeterProvider
-	var meter metric.Meter
 	var pm *poolMetrics
 	if name != "" {
-		mp = internalCtx.MeterProvider(ctx)
-		meter = mp.Meter(metrics.MeterName(2) + "/" + name)
-		pm = newPoolMetrics(meter)
+		pm = newPoolMetrics(internalCtx.MeterProvider(ctx), metrics.MeterName(2)+"/"+name)
 	}
 
 	pool := &Pool{
@@ -647,18 +647,13 @@ func (p *Pool) submitEvent(spanner span.Span, t time.Time) {
 
 // runArgs is the arguments for a job to be run.
 type runArgs struct {
+	// ctx is the context the job was submitted with. It carries the submitter's values (span context, baggage) to
+	// the per-job metric updates. It is not used for cancellation once the job is enqueued.
+	ctx context.Context
 	// f is the function to be run.
 	f func()
 	// p is the pool that the job is being run in.
 	p *Pool
-}
-
-// run runs the function.
-func (r runArgs) run() {
-	r.p.running.Add(1)
-	r.f()
-	r.p.running.Add(-1)
-	r.done()
 }
 
 // done is called when the job is done.
@@ -668,9 +663,9 @@ func (r runArgs) done() {
 	defer r.p.wg.Done()
 }
 
-// newRunArgs creates a new runArgs that will run f() and call onDone() when done. onDone can be nil.
-func (p *Pool) newRunArgs(f func()) runArgs {
-	return runArgs{f: f, p: p}
+// newRunArgs creates a new runArgs that will run f() in pool p, submitted with ctx.
+func (p *Pool) newRunArgs(ctx context.Context, f func()) runArgs {
+	return runArgs{ctx: ctx, f: f, p: p}
 }
 
 // runner is type used to listen for requests to run functions and then execute them one at at time.
@@ -690,23 +685,39 @@ type runner struct {
 	metrics *poolMetrics
 }
 
+func (r runner) runJob(job runArgs) {
+	defer job.done()
+	job.p.running.Add(1)
+	defer job.p.running.Add(-1)
+	if m := job.p.metrics; m != nil {
+		running := m.StaticRunning
+		if r.timeout > 0 {
+			running = m.DynamicRunning
+		}
+		running.Add(job.ctx, 1)
+		defer running.Add(job.ctx, -1)
+	}
+	job.f()
+}
+
 // run is the main loop for the runner. It will wait for a job to be submitted and then run it. If there is a
 // timeout, it will wait for that amount of time before timing out and being collected. This should
 // be run in a goroutine.
 func (r runner) run() {
+	// The runner-lifetime counters use context.Background(): a runner outlives the job that caused it to be spawned,
+	// so that job's context does not describe it.
 	var t *time.Timer
-	if r.timeout > 0 {
+	switch {
+	case r.timeout > 0:
 		t = time.NewTimer(r.timeout)
 		if r.metrics != nil {
 			r.metrics.DynamicExists.Add(context.Background(), 1)
 			defer r.metrics.DynamicExists.Add(context.Background(), -1)
 			r.metrics.DynamicTotal.Add(context.Background(), 1)
 		}
-	} else {
-		if r.metrics != nil {
-			r.metrics.StaticExists.Add(context.Background(), 1)
-			defer r.metrics.StaticExists.Add(context.Background(), -1)
-		}
+	case r.metrics != nil:
+		r.metrics.StaticExists.Add(context.Background(), 1)
+		defer r.metrics.StaticExists.Add(context.Background(), -1)
 	}
 	r.goRoutines.Add(1)
 	defer r.goRoutines.Add(-1)
@@ -729,13 +740,7 @@ func (r runner) runAlways() error {
 	if !ok {
 		return fmt.Errorf("runner canceled")
 	}
-	if r.metrics != nil {
-		r.metrics.StaticRunning.Add(context.Background(), 1)
-	}
-	args.run()
-	if r.metrics != nil {
-		r.metrics.StaticRunning.Add(context.Background(), -1)
-	}
+	r.runJob(args)
 	return nil
 }
 
@@ -749,13 +754,7 @@ func (r runner) runTimer(t *time.Timer) error {
 		if !ok {
 			return fmt.Errorf("runner canceled")
 		}
-		if r.metrics != nil {
-			r.metrics.DynamicRunning.Add(context.Background(), 1)
-		}
-		args.run()
-		if r.metrics != nil {
-			r.metrics.DynamicRunning.Add(context.Background(), -1)
-		}
+		r.runJob(args)
 		return nil
 	case <-t.C:
 		return fmt.Errorf("runner timed out")

@@ -21,19 +21,22 @@ type Resetter interface {
 
 // Pool is an advanced generics based sync.Pool. The generics make for less verbose code and prevent accidental assignments
 // of the wrong type which can cause a panic. This is NOT a drop in replacement for sync.Pool as we need to provide methods
-// a context object.
+// a context object. A Pool must be created with NewPool(): the zero value has no way to make a value, so its Get panics.
 //
 // In addition it can provide:
 //
 // - provides OTEL tracing for the pool.
-// - provides OTEL metrics for the pool if created with NewPool().
+// - provides OTEL metrics for the pool.
 // - If the type T implements the Resetter interface, the Reset() method will be called on the value before it is returned to the pool.
 //
 // If you have a type implementing Resetter, use the ./reset package to validate your reset in tests.
 type Pool[T any] struct {
 	p sync.Pool
 
-	buffer chan T
+	// buffer is nil unless WithBuffer() was used.
+	buffer *buffer[T]
+	// n makes a new value. It is called by Get when neither the buffer nor p has one.
+	n func() T
 
 	// reset is resetValueFor[T](): nil when T has no Reset() method. NewOwnedPool replaces it to reset in place.
 	reset func(v T) T
@@ -47,18 +50,27 @@ type opts struct {
 	meterOpts   []metric.MeterOption
 	prefixLevel int
 
+	// bufferSize is the total number of values the buffer holds, see WithBuffer(). <= 0, the default, means there is no
+	// buffer and the pool only uses the sync.Pool.
 	bufferSize int
 }
 
 // Option is an option for constructors in this package.
 type Option func(opts) (opts, error)
 
-// WithBuffer sets the buffer for the pool.
-// This is a channel of available values that are not in the pool. If this is set to 10 a
-// channel of capacity of 10 will be created. The Pool
-// will always use the buffer before creating new values. It will always attempt to put
-// values back into the buffer before putting them in the pool. If not set, the pool
-// will only use the sync.Pool.
+// WithBuffer sets the buffer for the pool. This is storage for up to size values that, unlike the values in the
+// underlying sync.Pool, are never taken away by the garbage collector. If not set or size is <= 0, the pool will only
+// use the sync.Pool.
+//
+// The buffer is split up per P (see runtime.GOMAXPROCS), like the sync.Pool is, so using it does not make the Ps
+// contend with each other. A Get looks in the part of the buffer belonging to the P it runs on, then in the sync.Pool,
+// then in the rest of the buffer, and only then creates a new value. A Put always attempts to put the value in the
+// buffer before putting it in the sync.Pool. Size the buffer to at least the number of Ps: below that the Ps share
+// parts of the buffer.
+//
+// How the buffer is split is decided from the number of Ps when NewPool() is called and is not changed afterwards. The
+// pool keeps working if runtime.GOMAXPROCS is changed after that, but the buffer is then split for the wrong number of
+// Ps, which makes it slower. If you change GOMAXPROCS yourself, do it before creating pools.
 func WithBuffer(size int) Option {
 	return func(o opts) (opts, error) {
 		o.bufferSize = size
@@ -102,9 +114,9 @@ func NewPool[T any](ctx context.Context, name string, n func() T, options ...Opt
 		}
 	}
 
-	var c chan T
+	var b *buffer[T]
 	if opts.bufferSize > 0 {
-		c = make(chan T, opts.bufferSize)
+		b = newBuffer[T](opts.bufferSize, runtime.GOMAXPROCS(0))
 	}
 
 	mn := fmt.Sprintf("%s:sync.Pool(%T)/%s", metrics.MeterName(2+opts.prefixLevel), t, name)
@@ -127,24 +139,17 @@ func NewPool[T any](ctx context.Context, name string, n func() T, options ...Opt
 		log.Default().Error(fmt.Sprintf("sync.NewPool(%s): %s", name, err))
 	}
 
-	p := Pool[T]{
-		buffer:          c,
+	// p.p.New is left unset on purpose: a Get on an empty sync.Pool then returns nil, which lets Pool.Get look in the
+	// rest of the buffer before it creates a value.
+	return &Pool[T]{
+		buffer:          b,
+		n:               n,
 		reset:           resetValueFor[T](),
 		getCalls:        gc,
 		putCalls:        pc,
 		newAllocated:    na,
 		bufferAllocated: ba,
 	}
-
-	p.p = sync.Pool{
-		New: func() any {
-			if p.newAllocated != nil {
-				p.newAllocated.Add(ctx, 1)
-			}
-			return n()
-		},
-	}
-	return &p
 }
 
 // resetValueFor returns the function that Pool.Put uses to reset a T, or nil when T has no Reset() method. It is
@@ -190,16 +195,38 @@ func (p *Pool[T]) Get(ctx context.Context) T {
 		p.getCalls.Add(ctx, 1)
 	}
 
-	select {
-	case v := <-p.buffer:
-		if p.bufferAllocated != nil {
-			p.bufferAllocated.Add(ctx, 1)
+	if p.buffer != nil {
+		if v, ok := p.buffer.get(); ok {
+			return p.buffered(ctx, v)
 		}
-		return v
-	default:
 	}
 
-	return p.p.Get().(T)
+	if v := p.p.Get(); v != nil {
+		return v.(T)
+	}
+
+	// We are about to create a value, so it is now worth looking in the parts of the buffer used by the other Ps.
+	if p.buffer != nil {
+		if v, ok := p.buffer.steal(); ok {
+			return p.buffered(ctx, v)
+		}
+	}
+
+	if p.n == nil {
+		panic("sync.Pool: Get called on a Pool that was not created with NewPool()")
+	}
+	if p.newAllocated != nil {
+		p.newAllocated.Add(ctx, 1)
+	}
+	return p.n()
+}
+
+// buffered records that v came out of the buffer and returns v.
+func (p *Pool[T]) buffered(ctx context.Context, v T) T {
+	if p.bufferAllocated != nil {
+		p.bufferAllocated.Add(ctx, 1)
+	}
+	return v
 }
 
 // Put puts a value back into the pool.
@@ -212,10 +239,8 @@ func (p *Pool[T]) Put(ctx context.Context, v T) {
 		v = p.reset(v)
 	}
 
-	select {
-	case p.buffer <- v:
+	if p.buffer != nil && p.buffer.put(v) {
 		return
-	default:
 	}
 	p.p.Put(v)
 }

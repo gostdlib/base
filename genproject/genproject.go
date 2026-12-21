@@ -17,13 +17,13 @@ var fs embed.FS
 func main() {
 	tmpls := template.Must(template.ParseFS(fs, "tmpls/*.tmpl"))
 
-	if _, err := os.Stat("context"); !os.IsNotExist(err) {
+	if _, err := os.Lstat("context"); !os.IsNotExist(err) {
 		panic("context directory already exists")
 	}
-	if _, err := os.Stat("errors"); !os.IsNotExist(err) {
+	if _, err := os.Lstat("errors"); !os.IsNotExist(err) {
 		panic("errors directory already exists")
 	}
-	if _, err := os.Stat("main.go"); !os.IsNotExist(err) {
+	if _, err := os.Lstat("main.go"); !os.IsNotExist(err) {
 		panic("main.go already exists")
 	}
 
@@ -34,21 +34,21 @@ func main() {
 		panic(err)
 	}
 
-	f, err := os.Create("context/context.go")
+	f, err := createNew("context/context.go")
 	if err != nil {
 		panic(err)
 	}
 	defer f.Close()
 	formatWrite(f, tmpls, "context.tmpl")
 
-	f, err = os.Create("errors/errors.go")
+	f, err = createNew("errors/errors.go")
 	if err != nil {
 		panic(err)
 	}
 	defer f.Close()
 	formatWrite(f, tmpls, "errors.tmpl")
 
-	f, err = os.Create("main.go")
+	f, err = createNew("main.go")
 	if err != nil {
 		panic(err)
 	}
@@ -59,15 +59,20 @@ func main() {
 		fmt.Println("Files generated. No go.mod was found, so before compiling you must run:")
 		fmt.Println("\tgo mod init <your module path>")
 		fmt.Println("\tgo get -tool github.com/gostdlib/base/values/generators/stringer")
-		fmt.Println("\tgo generate ./...")
+		fmt.Println("\tgo generate ./errors")
 		fmt.Println("\tgo mod tidy")
 		return
 	}
 
 	run("go", "get", "-tool", "github.com/gostdlib/base/values/generators/stringer")
-	run("go", "generate", "./...")
+	run("go", "generate", "./errors")
 	run("go", "mod", "tidy")
 	fmt.Println("Finished.")
+}
+
+// createNew creates name for writing. It fails if anything, including a dangling symlink, already exists at name.
+func createNew(name string) (*os.File, error) {
+	return os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0666)
 }
 
 // haveGoMod reports if the current directory is inside a Go module.

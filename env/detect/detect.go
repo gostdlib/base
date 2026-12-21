@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	v1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
 	typedV1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
@@ -92,7 +91,12 @@ func (i is) k8(ctx context.Context) bool {
 	return os.Getenv("KUBERNETES_SERVICE_HOST") != ""
 }
 
-// kindCluster checks if the current cluster is a kind cluster.
+// kindLabel is the node label that marks a node as part of a kind cluster.
+const kindLabel = "kind.x-k8s.io/cluster"
+
+// kindCluster checks if the current cluster is a kind cluster. Every node must have kindLabel. A kubelet can
+// set this label on its own Node (NodeRestriction only protects kubernetes.io and k8s.io labels), so a single
+// labeled node must not move every workload in the cluster out of production mode.
 func (i is) kindCluster(ctx context.Context) (bool, error) {
 	if testing.Testing() && i.testKind != nil {
 		return i.testKind(ctx)
@@ -103,12 +107,35 @@ func (i is) kindCluster(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	nodes, err := lister.List(ctx, metav1.ListOptions{})
-	if err != nil {
+	return i.kindFromLister(ctx, lister)
+}
+
+// kindFromLister reports if there is at least one node and every node has kindLabel.
+func (i is) kindFromLister(ctx context.Context, lister typedV1.NodeInterface) (bool, error) {
+	unlabeled, err := i.anyNode(ctx, lister, "!"+kindLabel)
+	if err != nil || unlabeled {
 		return false, err
 	}
+	return i.anyNode(ctx, lister, kindLabel)
+}
 
-	return i.detectKindFromNodes(nodes), nil
+// anyNode reports if any node matches the label selector. It requests one node at a time. A limited list with a
+// selector can return zero items while more exist, so continue tokens are followed.
+func (i is) anyNode(ctx context.Context, lister typedV1.NodeInterface, selector string) (bool, error) {
+	opts := metav1.ListOptions{LabelSelector: selector, Limit: 1}
+	for {
+		nodes, err := lister.List(ctx, opts)
+		if err != nil {
+			return false, err
+		}
+		if len(nodes.Items) > 0 {
+			return true, nil
+		}
+		if nodes.Continue == "" {
+			return false, nil
+		}
+		opts.Continue = nodes.Continue
+	}
 }
 
 // nodeLister returns a nodeLister for the current cluster.
@@ -124,17 +151,4 @@ func (i is) nodeLister(ctx context.Context) (typedV1.NodeInterface, error) {
 	}
 
 	return clientSet.CoreV1().Nodes(), nil
-}
-
-func (i is) detectKindFromNodes(nodes *v1.NodeList) bool {
-	if nodes == nil {
-		return false
-	}
-
-	for _, node := range nodes.Items {
-		if _, exists := node.Labels["kind.x-k8s.io/cluster"]; exists {
-			return true
-		}
-	}
-	return false
 }

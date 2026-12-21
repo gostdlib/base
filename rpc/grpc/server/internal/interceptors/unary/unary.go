@@ -22,6 +22,7 @@ type ErrConvert func(ctx context.Context, e errors.Error, meta grpcContext.Metad
 // Interceptor provide a unary interceptor for gRPC.
 type Interceptor struct {
 	errConvert  ErrConvert
+	reqConvert  func(ctx context.Context, req any) string
 	spanOptions []span.Option
 	intercepts  []grpc.UnaryServerInterceptor
 	chain       grpc.UnaryServerInterceptor
@@ -56,9 +57,18 @@ func WithIntercept(intercepts ...grpc.UnaryServerInterceptor) Option {
 	}
 }
 
+// WithReqConvert sets the function used to convert the request into the "Request" attribute that is
+// logged when the RPC returns an error. A nil fn disables request logging.
+func WithReqConvert(fn func(ctx context.Context, req any) string) Option {
+	return func(i *Interceptor) error {
+		i.reqConvert = fn
+		return nil
+	}
+}
+
 // New creates a new unary interceptor for gRPC. errConvert can be nil.
 func New(ctx context.Context, errConvert ErrConvert, options ...Option) (*Interceptor, error) {
-	u := &Interceptor{errConvert: errConvert}
+	u := &Interceptor{errConvert: errConvert, reqConvert: converters.Request}
 
 	for _, o := range options {
 		if err := o(u); err != nil {
@@ -77,7 +87,9 @@ func New(ctx context.Context, errConvert ErrConvert, options ...Option) (*Interc
 // Intercept is the main interceptor function that will be called by gRPC.
 // It adds a trace span and then calls the chain of interceptors.
 // The span options are applied to the span created for this call.
-func (u *Interceptor) Intercept(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+// A panic in the chain or handler is logged and returned to the client as codes.Internal. A call to runtime.Goexit()
+// is logged, as the RPC will not complete.
+func (u *Interceptor) Intercept(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
 	// Add our trace span.
 	opts := make([]span.Option, 0, len(u.spanOptions)+1)
 	opts = append(opts, span.WithName(info.FullMethod))
@@ -85,7 +97,18 @@ func (u *Interceptor) Intercept(ctx context.Context, req any, info *grpc.UnarySe
 	ctx, spanner := span.New(ctx, opts...)
 	defer spanner.End()
 
-	return u.chain(ctx, req, info, handler)
+	// gRPC runs handlers in their own goroutine without recovery, so a panic would crash the process.
+	// recover() returns nil for runtime.Goexit(), so returned is used to detect it.
+	returned := false
+	defer func() {
+		if r := recover(); r != nil || !returned {
+			resp, err = nil, converters.Recovered(ctx, info.FullMethod, r)
+		}
+	}()
+
+	resp, err = u.chain(ctx, req, info, handler)
+	returned = true
+	return resp, err
 }
 
 // attachMeta in an interceptor that attaches metadata to the context for the gRPC call.
@@ -126,24 +149,14 @@ func (u *Interceptor) errLogAndConvert(ctx context.Context, req any, info *grpc.
 	if md.Op != "" {
 		ctx = context.AddAttrs(ctx, slog.String("Op", md.Op))
 	}
-	ctx = context.AddAttrs(ctx, slog.String("Request", converters.Request(ctx, req)))
 
-	if e, ok := err.(errors.Error); ok {
-		e.Log(ctx)
-		if u.errConvert != nil {
-			status, cErr := u.errConvert(ctx, e, md)
-			if cErr != nil {
-				ce := errors.E(ctx, nil, nil, cErr)
-				ce.Log(ctx)
-				return nil, e
-			}
-			return nil, status.Err()
-		}
-		return nil, e
+	logCtx, e := converters.AsError(ctx, err)
+	if u.reqConvert != nil {
+		logCtx = context.AddAttrs(logCtx, slog.String("Request", u.reqConvert(ctx, req)))
 	}
-	e := errors.E(ctx, nil, nil, err)
-	e.Log(ctx)
-	return nil, e
+	e.Log(logCtx)
+
+	return nil, converters.Convert(ctx, err, e, md, u.errConvert)
 }
 
 // mustUUID generates a new UUID v7. If it fails, it panics.
