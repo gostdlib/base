@@ -76,7 +76,7 @@ package isset
 import (
 	"unsafe"
 
-	"github.com/go-json-experiment/json"
+	"encoding/json/v2"
 )
 
 // Compile time assertions that every type here implements the json v2 marshaling interfaces. Without these it is

@@ -5,7 +5,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/go-json-experiment/json/jsontext"
+	"encoding/json/jsontext"
 )
 
 var out []byte

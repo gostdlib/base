@@ -156,7 +156,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/go-json-experiment/json"
+	"encoding/json/v2"
 	"github.com/gostdlib/base/concurrency/sync"
 	"github.com/gostdlib/base/context"
 	"github.com/gostdlib/base/telemetry/otel/trace/span"

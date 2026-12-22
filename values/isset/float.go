@@ -5,8 +5,8 @@ import (
 	"strconv"
 	"unsafe"
 
-	"github.com/go-json-experiment/json"
-	"github.com/go-json-experiment/json/jsontext"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 )
 
 // Float32 is a type that represents an float32 that can be set or unset.
@@ -89,9 +89,7 @@ func (i *floatType[T]) UnmarshalJSON(data []byte) error {
 
 // UnmarshalJSONFrom implements the json.UnmarshalerFrom interface.
 func (v *floatType[T]) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	// ReadValue is used instead of ReadToken because jsontext.Token's Int, Uint and Float methods return a
-	// (value, error) pair in github.com/go-json-experiment/json but only a saturated value in the standard library's
-	// encoding/json/jsontext, which github.com/go-json-experiment/json aliases to under GOEXPERIMENT=jsonv2.
+	// ReadValue is used instead of ReadToken because jsontext.Token's numeric accessors return saturated values.
 	val, err := dec.ReadValue()
 	if err != nil {
 		return err

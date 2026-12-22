@@ -3,7 +3,7 @@ package isset
 import (
 	"testing"
 
-	"github.com/go-json-experiment/json"
+	"encoding/json/v2"
 )
 
 // TestUnmarshalJSONFrom tests decoding JSON numbers through the json v2 path. json.Unmarshal only reaches these

@@ -19,7 +19,7 @@ import (
 	"github.com/gostdlib/base/telemetry/otel/metrics"
 	"github.com/gostdlib/base/telemetry/otel/trace/span"
 
-	"github.com/go-json-experiment/json"
+	"encoding/json/v2"
 	"github.com/kylelemons/godebug/pretty"
 
 	"go.opentelemetry.io/otel/attribute"
